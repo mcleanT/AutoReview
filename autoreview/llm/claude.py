@@ -163,6 +163,67 @@ _CONTAINER_ERROR_TYPES = frozenset(
 )
 
 
+def _is_open_object(node: Any) -> bool:
+    return (
+        isinstance(node, dict)
+        and (node.get("type") == "object" or "properties" in node)
+        and ("properties" not in node or node.get("additionalProperties") not in (None, False))
+    )
+
+
+def _text_open_objects(schema: dict[str, Any]) -> tuple[dict[str, Any], frozenset[str]] | None:
+    """*schema* with each free-form object property sent as that object's JSON text, plus
+    the names of those properties; ``None`` when there is none, or when the result is still
+    open or recursive (an open object nested anywhere but a top-level property).
+
+    The JSON output format closes every object, so a ``dict`` field cannot carry anything
+    there, while the ``auto`` tool path it otherwise needs garbled about one Sonnet 5.5
+    extraction in seven (live 2026-10-22: a pseudo tool call written into a list field,
+    still wrong after three asks for 79 of 457 papers). As text, the field rides the
+    guaranteed-JSON route and is decoded and validated against the real model."""
+    texted = frozenset(
+        name for name, node in schema.get("properties", {}).items() if _is_open_object(node)
+    )
+    if not texted:
+        return None
+    sent = copy.deepcopy(schema)
+    for name in texted:
+        node = sent["properties"][name]
+        hint = (
+            'The JSON text of an object, for example {"key": "value"}; '
+            "an empty string when there is nothing to report."
+        )
+        description = node.get("description")
+        sent["properties"][name] = {
+            "type": "string",
+            "title": node.get("title", name),
+            "description": f"{description} {hint}" if description else hint,
+        }
+    if not schema_is_closed(sent) or schema_is_recursive(sent):
+        return None
+    return sent, texted
+
+
+def _untext_open_objects(data: Any, texted: frozenset[str]) -> Any:
+    """*data* with each texted property decoded: an empty string is an absent field; text
+    that is not JSON is left as it is, so validation against the real model refuses it."""
+    if not isinstance(data, dict):
+        return data
+    data = dict(data)
+    for name in texted:
+        raw = data.get(name)
+        if not isinstance(raw, str):
+            continue
+        if not raw.strip():
+            del data[name]
+            continue
+        try:
+            data[name] = json.loads(raw)
+        except ValueError:
+            continue
+    return data
+
+
 def _decode_stringified(data: Any, exc: ValidationError) -> Any | None:
     """A copy of tool input *data* in which each string standing where a list or object was
     expected is replaced by its JSON decoding; ``None`` when no such string decodes to one.
@@ -312,10 +373,18 @@ class ClaudeLLMProvider:
         schema = response_model.model_json_schema()
         forced = forced_tool_choice_supported(effective_model)
         # Where the tool cannot be forced, a closed, non-recursive schema goes through the
-        # API's JSON output format, which guarantees schema-shaped JSON; an open one (a
-        # free-form dict field) or a recursive one keeps ``auto`` tool use plus an
-        # instruction naming the tool.
-        json_format = not forced and schema_is_closed(schema) and not schema_is_recursive(schema)
+        # API's JSON output format, which guarantees schema-shaped JSON, and so does one
+        # whose only open objects are top-level properties, sent as JSON text; any other
+        # open or recursive schema keeps ``auto`` tool use plus an instruction naming the
+        # tool.
+        json_schema: dict[str, Any] | None = None
+        texted: frozenset[str] = frozenset()
+        if not forced and not schema_is_recursive(schema):
+            if schema_is_closed(schema):
+                json_schema = schema
+            elif (as_text := _text_open_objects(schema)) is not None:
+                json_schema, texted = as_text
+        json_format = json_schema is not None
         if not forced and not json_format:
             system = f"{system}\n\n{_STRUCTURED_INSTRUCTION}" if system else _STRUCTURED_INSTRUCTION
         if system:
@@ -323,15 +392,19 @@ class ClaudeLLMProvider:
                 {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
             ]
 
-        if json_format:
+        if json_schema is not None:
             kwargs["output_config"] = {
-                "format": {"type": "json_schema", "schema": anthropic.transform_schema(schema)}
+                "format": {"type": "json_schema", "schema": anthropic.transform_schema(json_schema)}
             }
             turns = await self._send(kwargs)
             response = turns[-1]
             if response.stop_reason in ("max_tokens", "refusal"):
                 raise IncompleteLLMOutputError(effective_model, response.stop_reason, "no JSON")
-            parsed = response_model.model_validate_json(_text(response))
+            if texted:
+                data = _untext_open_objects(json.loads(_text(response)), texted)
+                parsed = response_model.model_validate(data)
+            else:
+                parsed = response_model.model_validate_json(_text(response))
             return self._structured_result(turns, parsed, response_model, model_override)
 
         kwargs["tools"] = [
