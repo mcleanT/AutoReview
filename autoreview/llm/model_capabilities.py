@@ -159,3 +159,36 @@ def min_max_tokens(model: str) -> int:
     if base in THINKING_BY_DEFAULT or base not in SAMPLING_SUPPORT:
         return THINKING_MIN_MAX_TOKENS
     return 0
+
+
+# --- Output limit -----------------------------------------------------------------------------
+#
+# The largest ``max_tokens`` each model accepts (Anthropic models overview, 2026-10). A turn
+# that stops at a lower ceiling is sent once more at this limit; a model missing here never
+# is, because a ceiling above its real limit fails the request.
+MAX_OUTPUT_TOKENS: dict[str, int] = {
+    **dict.fromkeys(
+        (
+            "claude-fable-5-1",
+            "claude-fable-5",
+            "claude-mythos-5-1",
+            "claude-mythos-5",
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-4-6",
+            "claude-haiku-5-5",
+        ),
+        128_000,
+    ),
+    "claude-haiku-4-5": 64_000,
+}
+
+
+def max_output_tokens(model: str) -> int:
+    """The largest ``max_tokens`` *model* accepts (0 = not known)."""
+    return MAX_OUTPUT_TOKENS.get(normalize_model_id(model), 0)

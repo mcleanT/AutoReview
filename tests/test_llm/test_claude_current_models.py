@@ -18,10 +18,12 @@ from pydantic import BaseModel, ValidationError
 
 from autoreview.llm import model_capabilities as mc
 from autoreview.llm.claude import (
+    NON_STREAMED_MAX_TOKENS,
     STRUCTURED_AUTO_ATTEMPTS,
     STRUCTURED_TOOL_NAME,
     ClaudeLLMProvider,
     IncompleteLLMOutputError,
+    _retryable,
     schema_is_closed,
     schema_is_recursive,
 )
@@ -60,7 +62,7 @@ _TOOL = {"type": "tool_use", "id": "toolu_1", "name": STRUCTURED_TOOL_NAME, "inp
 _JSON = {"type": "text", "text": '{"value": "x"}'}
 
 
-def _body(model: str, content: list[dict[str, Any]], stop_reason: str = "end_turn") -> dict:
+def _body(model: str, content: list[dict[str, Any]], stop_reason: str | None = "end_turn") -> dict:
     return {
         "id": "msg_1",
         "type": "message",
@@ -71,6 +73,37 @@ def _body(model: str, content: list[dict[str, Any]], stop_reason: str = "end_tur
         "stop_sequence": None,
         "usage": {"input_tokens": 3, "output_tokens": 2},
     }
+
+
+def _sse(model: str, content: list[dict[str, Any]], stop_reason: str) -> str:
+    """The same reply as a server-sent event stream, as ``messages.stream`` receives it."""
+    events: list[dict[str, Any]] = [
+        {"type": "message_start", "message": {**_body(model, [], None), "id": "msg_2"}}
+    ]
+    for i, block in enumerate(content):
+        kind = block["type"]
+        if kind == "text":
+            start, delta = {**block, "text": ""}, {"type": "text_delta", "text": block["text"]}
+        elif kind == "thinking":
+            start = {**block, "signature": ""}
+            delta = {"type": "signature_delta", "signature": block["signature"]}
+        else:
+            start = {**block, "input": {}}
+            delta = {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
+        events += [
+            {"type": "content_block_start", "index": i, "content_block": start},
+            {"type": "content_block_delta", "index": i, "delta": delta},
+            {"type": "content_block_stop", "index": i},
+        ]
+    events += [
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+            "usage": {"output_tokens": 5},
+        },
+        {"type": "message_stop"},
+    ]
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
 
 
 def _provider(
@@ -84,6 +117,12 @@ def _provider(
         body = json.loads(request.content)
         captured.append(body)
         content, stop = replies[min(len(captured), len(replies)) - 1]
+        if body.get("stream"):
+            return httpx.Response(
+                200,
+                text=_sse(body["model"], content, stop),
+                headers={"content-type": "text/event-stream"},
+            )
         return httpx.Response(200, json=_body(body["model"], content, stop))
 
     provider = ClaudeLLMProvider(model=model, api_key="test-key")
@@ -209,16 +248,87 @@ async def test_a_prose_answer_is_resent_once_then_refused() -> None:
 
 
 @pytest.mark.parametrize("model_cls", [_Answer, _Scores], ids=["json_format", "tool"])
-@pytest.mark.parametrize("stop", ["max_tokens", "refusal"])
-async def test_a_stopped_structured_turn_is_typed_and_not_resent(
-    stop: str, model_cls: type[BaseModel]
+@pytest.mark.parametrize(("stop", "calls"), [("max_tokens", 2), ("refusal", 1)])
+async def test_a_stopped_structured_turn_is_typed(
+    stop: str, calls: int, model_cls: type[BaseModel]
 ) -> None:
+    """A refusal is never re-sent; a ceiling stop is re-sent once at the model's limit."""
     captured: list[dict[str, Any]] = []
     provider = _provider("claude-sonnet-5-5", captured, [([_THINKING], stop)])
     with pytest.raises(IncompleteLLMOutputError) as exc:
         await provider.generate_structured("q", model_cls)
     assert exc.value.stop_reason == stop
-    assert len(captured) == 1
+    assert len(captured) == calls
+
+
+_RAISE_CASES = [
+    ("json_format", lambda p: p.generate_structured("q", _Answer), [_THINKING, _JSON]),
+    ("tool", lambda p: p.generate_structured("q", _Scores), [_THINKING, _TOOL]),
+    ("text", lambda p: p.generate("q"), [_THINKING, {"type": "text", "text": "x"}]),
+]
+
+
+@pytest.mark.parametrize(("name", "call", "answer"), _RAISE_CASES, ids=[c[0] for c in _RAISE_CASES])
+async def test_a_ceiling_stop_is_resent_streamed_at_the_model_limit(
+    name: str, call: Any, answer: list[dict[str, Any]]
+) -> None:
+    """Live 2026-10-22: AutoReview's clustering call stopped at the 16k floor with no JSON."""
+    captured: list[dict[str, Any]] = []
+    replies = [([_THINKING], "max_tokens"), (answer, "end_turn")]
+    result = await call(_provider("claude-sonnet-5-5", captured, replies))
+    assert [c["max_tokens"] for c in captured] == [mc.THINKING_MIN_MAX_TOKENS, 128_000]
+    assert "stream" not in captured[0] and captured[1]["stream"] is True
+    assert captured[1]["messages"] == captured[0]["messages"]
+    # Both turns were billed, so both are counted.
+    assert (result.input_tokens, result.output_tokens) == (6, 7)
+    value = result.content if name == "text" else result.parsed.value
+    assert value == "x"
+
+
+async def test_a_ceiling_at_or_above_the_limit_or_an_unknown_limit_is_not_resent() -> None:
+    for model, ceiling in (("claude-sonnet-5-5", 128_000), ("claude-next-9", 16_000)):
+        captured: list[dict[str, Any]] = []
+        provider = _provider(model, captured, [([_THINKING], "max_tokens")])
+        with pytest.raises(IncompleteLLMOutputError):
+            await provider.generate_structured("q", _Answer, max_tokens=ceiling)
+        assert len(captured) == 1
+
+
+async def test_a_ceiling_too_large_to_send_unstreamed_is_streamed() -> None:
+    """The SDK raises ValueError for a non-streamed request above ~21k output tokens."""
+    captured: list[dict[str, Any]] = []
+    provider = _provider("claude-sonnet-5-5", captured, [([_THINKING, _JSON], "end_turn")])
+    result = await provider.generate_structured("q", _Answer, max_tokens=NON_STREAMED_MAX_TOKENS)
+    assert result.parsed.value == "x" and "stream" not in captured[0]
+    result = await provider.generate_structured(
+        "q", _Answer, max_tokens=NON_STREAMED_MAX_TOKENS + 1
+    )
+    assert result.parsed.value == "x" and captured[1]["stream"] is True
+
+
+def _status_error(cls: type[anthropic.APIStatusError], status: int, body: Any) -> Exception:
+    response = httpx.Response(status, request=httpx.Request("POST", "https://api.test"))
+    return cls("e", response=response, body=body)
+
+
+def test_streamed_overload_and_server_errors_are_retried() -> None:
+    def stream_error(kind: str) -> Exception:
+        return _status_error(anthropic.APIStatusError, 200, {"error": {"type": kind}})
+
+    assert _retryable(stream_error("overloaded_error"))
+    assert _retryable(stream_error("api_error"))
+    assert _retryable(_status_error(anthropic.RateLimitError, 429, None))
+    assert _retryable(_status_error(anthropic.InternalServerError, 529, None))
+    assert not _retryable(stream_error("invalid_request_error"))
+    assert not _retryable(_status_error(anthropic.BadRequestError, 400, {"error": {}}))
+    assert not _retryable(ValueError("x"))
+
+
+def test_max_output_tokens_knows_only_documented_limits() -> None:
+    assert mc.max_output_tokens("claude-sonnet-5-5") == 128_000
+    assert mc.max_output_tokens("claude-sonnet-5-5[1m]") == 128_000
+    assert mc.max_output_tokens("claude-haiku-4-5-20251001") == 64_000
+    assert mc.max_output_tokens("claude-next-9") == 0
 
 
 async def test_a_list_sent_as_json_text_is_decoded_and_validated_again() -> None:

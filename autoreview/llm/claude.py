@@ -8,10 +8,11 @@ from typing import Any, TypeVar
 import anthropic
 import structlog
 from pydantic import BaseModel, ValidationError
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from autoreview.llm.model_capabilities import (
     forced_tool_choice_supported,
+    max_output_tokens,
     min_max_tokens,
     sampling_params,
 )
@@ -30,9 +31,28 @@ _STRUCTURED_INSTRUCTION = (
 )
 
 
+#: The largest ceiling the SDK sends unstreamed: it refuses a request it expects to take
+#: over 10 minutes, estimating 128k output tokens per hour.
+NON_STREAMED_MAX_TOKENS = 128_000 * 600 // 3600
+#: Error types a streamed turn reports as an ``error`` event on a 200 response, which the SDK
+#: raises as a plain ``APIStatusError`` rather than ``RateLimitError``/``InternalServerError``.
+_RETRYABLE_STREAM_ERRORS = frozenset({"overloaded_error", "api_error", "rate_limit_error"})
+
+
+def _retryable(exc: BaseException) -> bool:
+    """Rate limits and server errors, whether returned as a status or inside a stream."""
+    if isinstance(exc, (anthropic.RateLimitError, anthropic.InternalServerError)):
+        return True
+    if not isinstance(exc, anthropic.APIStatusError) or not isinstance(exc.body, dict):
+        return False
+    error = exc.body.get("error")
+    return isinstance(error, dict) and error.get("type") in _RETRYABLE_STREAM_ERRORS
+
+
 class IncompleteLLMOutputError(RuntimeError):
-    """The model stopped without a usable answer (``max_tokens`` with nothing written, or a
-    ``refusal``). Not retried: the identical request stops the same way."""
+    """The model stopped without a usable answer (``max_tokens`` with nothing written at the
+    model's output limit, or a ``refusal``). Not retried: the identical request stops the
+    same way."""
 
     def __init__(self, model: str, stop_reason: str | None, detail: str) -> None:
         super().__init__(f"{model} stopped with stop_reason={stop_reason!r}: {detail}")
@@ -46,6 +66,22 @@ def _max_tokens(model: str, requested: int) -> int:
         logger.debug("llm.max_tokens.floored", model=model, requested=requested, applied=floor)
         return floor
     return requested
+
+
+def _tokens(responses: list[Any]) -> dict[str, int]:
+    """Token counts summed over every billed turn of one call (a prose answer re-sent, or a
+    turn stopped at the ceiling and sent again at the model's limit)."""
+    usage = [r.usage for r in responses]
+    return {
+        "input_tokens": sum(u.input_tokens for u in usage),
+        "output_tokens": sum(u.output_tokens for u in usage),
+        "cache_creation_input_tokens": sum(
+            getattr(u, "cache_creation_input_tokens", 0) or 0 for u in usage
+        ),
+        "cache_read_input_tokens": sum(
+            getattr(u, "cache_read_input_tokens", 0) or 0 for u in usage
+        ),
+    }
 
 
 def _text(response: Any) -> str:
@@ -179,7 +215,7 @@ class ClaudeLLMProvider:
         self.max_tokens_structured = max_tokens_structured
 
     @retry(
-        retry=retry_if_exception_type((anthropic.RateLimitError, anthropic.InternalServerError)),
+        retry=retry_if_exception(_retryable),
         wait=wait_exponential(multiplier=1, min=2, max=60),
         stop=stop_after_attempt(5),
     )
@@ -208,38 +244,46 @@ class ClaudeLLMProvider:
                 {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
             ]
 
-        response = await self.client.messages.create(**kwargs)
-
-        cache_creation = getattr(response.usage, "cache_creation_input_tokens", 0) or 0
-        cache_read = getattr(response.usage, "cache_read_input_tokens", 0) or 0
+        turns = await self._send(kwargs)
+        response = turns[-1]
 
         text = _text(response)
         if not text and response.stop_reason in ("max_tokens", "refusal"):
             raise IncompleteLLMOutputError(effective_model, response.stop_reason, "no text written")
 
-        result = LLMResponse(
-            content=text,
-            input_tokens=response.usage.input_tokens,
-            output_tokens=response.usage.output_tokens,
-            cache_creation_input_tokens=cache_creation,
-            cache_read_input_tokens=cache_read,
-            model=response.model,
-        )
-
-        logger.info(
-            "llm.generate",
-            model=response.model,
-            requested_model=model_override,
-            input_tokens=response.usage.input_tokens,
-            output_tokens=response.usage.output_tokens,
-            cache_creation_input_tokens=cache_creation,
-            cache_read_input_tokens=cache_read,
-        )
-
+        tokens = _tokens(turns)
+        result = LLMResponse(content=text, model=response.model, **tokens)
+        logger.info("llm.generate", model=response.model, requested_model=model_override, **tokens)
         return result
 
+    async def _send(self, kwargs: dict[str, Any]) -> list[Any]:
+        """Send one request and return its billed turns, the answer last.
+
+        A turn stopped at ``max_tokens`` below the model's output limit is sent once more at
+        that limit (streamed: the SDK refuses a non-streamed request that large). Thinking
+        counts toward the ceiling, and some answers outgrow the 16k floor: live 2026-10-22,
+        ``clustering`` (every finding in the corpus, one call) stopped with no JSON."""
+        response = await self._create(kwargs)
+        limit = max_output_tokens(kwargs["model"])
+        if response.stop_reason != "max_tokens" or kwargs["max_tokens"] >= limit:
+            return [response]
+        logger.warning(
+            "llm.max_tokens.raised",
+            model=kwargs["model"],
+            stopped_at=kwargs["max_tokens"],
+            raised_to=limit,
+        )
+        return [response, await self._create({**kwargs, "max_tokens": limit})]
+
+    async def _create(self, kwargs: dict[str, Any]) -> Any:
+        """One turn, streamed when the ceiling is too large for the SDK to send unstreamed."""
+        if kwargs["max_tokens"] <= NON_STREAMED_MAX_TOKENS:
+            return await self.client.messages.create(**kwargs)
+        async with self.client.messages.stream(**kwargs) as stream:
+            return await stream.get_final_message()
+
     @retry(
-        retry=retry_if_exception_type((anthropic.RateLimitError, anthropic.InternalServerError)),
+        retry=retry_if_exception(_retryable),
         wait=wait_exponential(multiplier=1, min=2, max=60),
         stop=stop_after_attempt(5),
     )
@@ -282,11 +326,12 @@ class ClaudeLLMProvider:
             kwargs["output_config"] = {
                 "format": {"type": "json_schema", "schema": anthropic.transform_schema(schema)}
             }
-            response = await self.client.messages.create(**kwargs)
+            turns = await self._send(kwargs)
+            response = turns[-1]
             if response.stop_reason in ("max_tokens", "refusal"):
                 raise IncompleteLLMOutputError(effective_model, response.stop_reason, "no JSON")
             parsed = response_model.model_validate_json(_text(response))
-            return self._structured_result(response, parsed, response_model, model_override)
+            return self._structured_result(turns, parsed, response_model, model_override)
 
         kwargs["tools"] = [
             {
@@ -302,8 +347,10 @@ class ClaudeLLMProvider:
 
         attempts = 1 if forced else STRUCTURED_AUTO_ATTEMPTS
         tool_block = None
+        turns: list[Any] = []
         for attempt in range(1, attempts + 1):
-            response = await self.client.messages.create(**kwargs)
+            turns += await self._send(kwargs)
+            response = turns[-1]
             tool_block = next(
                 (
                     b
@@ -342,36 +389,23 @@ class ClaudeLLMProvider:
                 response_model=response_model.__name__,
             )
             parsed = response_model.model_validate(repaired)
-        return self._structured_result(response, parsed, response_model, model_override)
+        return self._structured_result(turns, parsed, response_model, model_override)
 
     @staticmethod
     def _structured_result(
-        response: Any,
+        turns: list[Any],
         parsed: BaseModel,
         response_model: type[BaseModel],
         model_override: str | None,
     ) -> LLMStructuredResponse:
-        cache_creation = getattr(response.usage, "cache_creation_input_tokens", 0) or 0
-        cache_read = getattr(response.usage, "cache_read_input_tokens", 0) or 0
-
-        result = LLMStructuredResponse(
-            parsed=parsed,
-            input_tokens=response.usage.input_tokens,
-            output_tokens=response.usage.output_tokens,
-            cache_creation_input_tokens=cache_creation,
-            cache_read_input_tokens=cache_read,
-            model=response.model,
-        )
-
+        model = turns[-1].model
+        tokens = _tokens(turns)
+        result = LLMStructuredResponse(parsed=parsed, model=model, **tokens)
         logger.info(
             "llm.generate_structured",
-            model=response.model,
+            model=model,
             requested_model=model_override,
             response_model=response_model.__name__,
-            input_tokens=response.usage.input_tokens,
-            output_tokens=response.usage.output_tokens,
-            cache_creation_input_tokens=cache_creation,
-            cache_read_input_tokens=cache_read,
+            **tokens,
         )
-
         return result
