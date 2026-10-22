@@ -49,6 +49,49 @@ def _format_theme_findings(
     return "\n".join(blocks)
 
 
+CLUSTERING_ATTEMPTS = 2
+
+
+class IncompleteClusteringError(RuntimeError):
+    """Every clustering answer left most extracted papers without a theme.
+
+    A structurally valid answer can still be empty: on Claude 5.5 a re-sent clustering
+    call once returned one theme with no papers and no sub-themes. Downstream that reads
+    as "the literature has one theme", so the node fails instead.
+    """
+
+
+def _prefix_index(extractions: dict[str, PaperExtraction]) -> dict[str, str | None]:
+    """Map the eight-character id the prompts show back to the full paper id.
+
+    A prefix shared by two papers maps to None, so it resolves to neither.
+    """
+    index: dict[str, str | None] = {}
+    for pid in extractions:
+        prefix = pid[:8]
+        index[prefix] = None if prefix in index and index[prefix] != pid else pid
+    return index
+
+
+def _resolve_ids(ids: list[str], index: dict[str, str | None]) -> list[str]:
+    """Full paper ids for the ids an answer names, in order, without repeats or unknowns."""
+    resolved: list[str] = []
+    for pid in ids:
+        full = index.get(pid[:8])
+        if full is not None and full.startswith(pid) and full not in resolved:
+            resolved.append(full)
+    return resolved
+
+
+def _clustering_usable(themes: list[Theme], n_papers: int) -> bool:
+    """At least two themes carry papers, and together they cover half the papers."""
+    if n_papers == 0:
+        return True
+    with_papers = [t for t in themes if t.paper_ids]
+    covered = {pid for t in with_papers for pid in t.paper_ids}
+    return len(with_papers) >= min(2, n_papers) and 2 * len(covered) >= n_papers
+
+
 class ThematicClusterer:
     """Clusters findings into themes using LLM-based analysis."""
 
@@ -60,45 +103,77 @@ class ThematicClusterer:
         extractions: dict[str, PaperExtraction],
         scope_document: str,
     ) -> list[Theme]:
-        """Cluster findings into themes and sub-themes."""
+        """Cluster findings into themes and sub-themes.
+
+        Papers appear in the prompt by their first eight characters, so the ids in the
+        answer are resolved back to full ids, and a theme's papers include its
+        sub-themes' papers. An answer that leaves most papers unthemed is asked again
+        once, then raises ``IncompleteClusteringError``.
+        """
         findings_text = _format_findings_for_clustering(extractions)
+        index = _prefix_index(extractions)
 
         prompt = build_clustering_prompt(scope_document, findings_text)
-        response = await self.llm.generate_structured(
-            prompt=prompt,
-            response_model=ClusteringResult,
-            system=CLUSTERING_SYSTEM_PROMPT,
-        )
-        result: ClusteringResult = response.parsed
+        for attempt in range(1, CLUSTERING_ATTEMPTS + 1):
+            response = await self.llm.generate_structured(
+                prompt=prompt,
+                response_model=ClusteringResult,
+                system=CLUSTERING_SYSTEM_PROMPT,
+            )
+            result: ClusteringResult = response.parsed
+            themes = self._themes(result, index)
+            covered = {pid for t in themes for pid in t.paper_ids}
 
-        logger.info(
-            "clustering.complete",
-            themes=len(result.themes),
-            input_tokens=response.input_tokens,
-            output_tokens=response.output_tokens,
+            logger.info(
+                "clustering.complete",
+                themes=len(result.themes),
+                themes_with_papers=sum(1 for t in themes if t.paper_ids),
+                papers_covered=len(covered),
+                papers=len(extractions),
+                attempt=attempt,
+                input_tokens=response.input_tokens,
+                output_tokens=response.output_tokens,
+            )
+            if _clustering_usable(themes, len(extractions)):
+                return themes
+            logger.warning(
+                "clustering.incomplete_answer",
+                attempt=attempt,
+                attempts=CLUSTERING_ATTEMPTS,
+                themes=len(themes),
+                papers_covered=len(covered),
+                papers=len(extractions),
+            )
+
+        raise IncompleteClusteringError(
+            f"{CLUSTERING_ATTEMPTS} clustering answers each left most of "
+            f"{len(extractions)} papers without a theme (last: {len(themes)} themes "
+            f"covering {len(covered)} papers)"
         )
 
-        # Convert to domain models
+    @staticmethod
+    def _themes(result: ClusteringResult, index: dict[str, str | None]) -> list[Theme]:
+        """Domain themes with full paper ids; a theme holds its sub-themes' papers too."""
         themes: list[Theme] = []
         for tc in result.themes:
             sub_themes = [
                 SubTheme(
                     name=st.name,
                     description=st.description,
-                    paper_ids=st.paper_ids,
+                    paper_ids=_resolve_ids(st.paper_ids, index),
                     finding_claims=st.finding_claims,
                 )
                 for st in tc.sub_themes
             ]
+            named = list(tc.paper_ids) + [pid for st in sub_themes for pid in st.paper_ids]
             themes.append(
                 Theme(
                     name=tc.name,
                     description=tc.description,
-                    paper_ids=tc.paper_ids,
+                    paper_ids=_resolve_ids(named, index),
                     sub_themes=sub_themes,
                 )
             )
-
         return themes
 
     async def detect_contradictions(
@@ -109,6 +184,7 @@ class ThematicClusterer:
         """Detect consensus claims and contradictions within each theme."""
         all_consensus: list[ConsensusClaim] = []
         all_contradictions: list[Contradiction] = []
+        index = _prefix_index(extractions)
 
         for theme in themes:
             findings_text = _format_theme_findings(theme.paper_ids, extractions)
@@ -127,15 +203,17 @@ class ThematicClusterer:
                 all_consensus.append(
                     ConsensusClaim(
                         claim=cc.claim,
-                        supporting_paper_ids=cc.supporting_paper_ids,
+                        supporting_paper_ids=_resolve_ids(cc.supporting_paper_ids, index),
                         strength=cc.strength,
                         evidence_count=cc.evidence_count,
                     )
                 )
 
             for ci in result.contradictions:
-                side_a = [extractions[pid] for pid in ci.paper_ids_a if pid in extractions]
-                side_b = [extractions[pid] for pid in ci.paper_ids_b if pid in extractions]
+                ids_a = _resolve_ids(ci.paper_ids_a, index)
+                ids_b = _resolve_ids(ci.paper_ids_b, index)
+                side_a = [extractions[pid] for pid in ids_a]
+                side_b = [extractions[pid] for pid in ids_b]
                 resolution = resolve_contradiction(
                     claim_a=ci.claim_a,
                     claim_b=ci.claim_b,
@@ -146,8 +224,8 @@ class ThematicClusterer:
                     Contradiction(
                         claim_a=ci.claim_a,
                         claim_b=ci.claim_b,
-                        paper_ids_a=ci.paper_ids_a,
-                        paper_ids_b=ci.paper_ids_b,
+                        paper_ids_a=ids_a,
+                        paper_ids_b=ids_b,
                         possible_explanation=ci.possible_explanation,
                         theme=theme.name,
                         resolution=resolution,

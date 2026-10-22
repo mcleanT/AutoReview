@@ -559,6 +559,11 @@ class PipelineNodes:
 
         mode = self.config.extraction.extraction_mode
         papers = kb.screened_papers
+        if mode not in ("programmatic", "hybrid") and kb.extractions:
+            # A run resumed at this node keeps the papers it already extracted.
+            screened = len(papers)
+            papers = [sp for sp in papers if sp.paper.id not in kb.extractions]
+            logger.info("extraction.kept_existing", kept=screened - len(papers))
         logger.info("extraction.start", mode=mode, papers=len(papers))
 
         # ── Programmatic or hybrid: run deterministic extractor first ──

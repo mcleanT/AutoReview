@@ -247,6 +247,26 @@ async def test_a_prose_answer_is_resent_once_then_refused() -> None:
     assert len(captured) == STRUCTURED_AUTO_ATTEMPTS
 
 
+async def test_an_unusable_tool_input_is_asked_again_up_to_the_attempt_limit() -> None:
+    """Live 2026-10-22: about one Sonnet 5.5 extraction call in seven put a pseudo tool call,
+    as text, where a list or dict belonged, and the paper was dropped."""
+    garbled = {**_TOOL, "input": {"value": "x", "scores": '\n<invoke name="structured_output">'}}
+    captured: list[dict[str, Any]] = []
+    provider = _provider(
+        "claude-sonnet-5-5", captured, [([garbled], "tool_use"), ([_TOOL], "tool_use")]
+    )
+    result = await provider.generate_structured("q", _Scores)
+    assert result.parsed.value == "x"
+    assert len(captured) == 2
+    assert (result.input_tokens, result.output_tokens) == (6, 4)
+
+    captured.clear()
+    provider = _provider("claude-sonnet-5-5", captured, [([garbled], "tool_use")])
+    with pytest.raises(ValidationError):
+        await provider.generate_structured("q", _Scores)
+    assert len(captured) == STRUCTURED_AUTO_ATTEMPTS
+
+
 @pytest.mark.parametrize("model_cls", [_Answer, _Scores], ids=["json_format", "tool"])
 @pytest.mark.parametrize(("stop", "calls"), [("max_tokens", 2), ("refusal", 1)])
 async def test_a_stopped_structured_turn_is_typed(

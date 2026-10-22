@@ -1,6 +1,15 @@
 from __future__ import annotations
 
-from autoreview.analysis.clustering import ThematicClusterer, _format_findings_for_clustering
+import pytest
+
+from autoreview.analysis.clustering import (
+    CLUSTERING_ATTEMPTS,
+    IncompleteClusteringError,
+    ThematicClusterer,
+    _format_findings_for_clustering,
+    _prefix_index,
+    _resolve_ids,
+)
 from autoreview.analysis.evidence_map import (
     EvidenceMap,
     Theme,
@@ -182,3 +191,136 @@ class TestGapDetector:
         assert gaps[0].expected_topic == "Viral microbiome"
         assert gaps[0].severity == "major"
         assert score == 0.75
+
+
+# Attempt 5 of the IPF rehearsal (2026-10-22): the prompt names each paper by its first
+# eight characters, the answer put papers only under sub-themes, and one re-sent answer
+# held a single theme with no papers at all.
+_LONG = ["a5aa76f9" + "0" * 24, "a81d84e8" + "1" * 24, "041665a4" + "2" * 24, "77c0ffee" + "3" * 24]
+
+
+def _long_extractions() -> dict[str, PaperExtraction]:
+    return {
+        pid: PaperExtraction(
+            paper_id=pid,
+            key_findings=[
+                Finding(
+                    claim=f"Claim {i}", evidence_strength=EvidenceStrength.MODERATE, paper_id=pid
+                )
+            ],
+            methods_summary="m",
+            limitations="l",
+        )
+        for i, pid in enumerate(_LONG)
+    }
+
+
+def _answer(*themes: ThemeCluster) -> LLMStructuredResponse:
+    return LLMStructuredResponse(
+        parsed=ClusteringResult(themes=list(themes)), input_tokens=1, output_tokens=1
+    )
+
+
+_EMPTY = _answer(ThemeCluster(name="Genetic determinants", description="Only required fields"))
+_SHORT_IDS = _answer(
+    ThemeCluster(
+        name="AT2 failure",
+        description="d",
+        sub_themes=[
+            SubThemeCluster(name="Telomeres", description="d", paper_ids=["a5aa76f9", "a81d84e8"]),
+            SubThemeCluster(name="Senescence", description="d", paper_ids=["a81d84e8", "zzzzzzzz"]),
+        ],
+    ),
+    ThemeCluster(name="Niche", description="d", paper_ids=["041665a4"]),
+)
+
+
+class _Scripted:
+    """Answers clustering calls in order; contradiction calls name papers by short id."""
+
+    def __init__(self, *clusterings: LLMStructuredResponse) -> None:
+        self.clusterings = list(clusterings)
+        self.calls = 0
+
+    async def generate_structured(self, prompt, response_model, **kwargs):
+        if response_model is ClusteringResult:
+            self.calls += 1
+            return self.clusterings.pop(0)
+        return LLMStructuredResponse(
+            parsed=ContradictionResult(
+                consensus_claims=[
+                    ConsensusClaimResult(
+                        claim="c",
+                        supporting_paper_ids=["a5aa76f9"],
+                        strength="weak",
+                        evidence_count=1,
+                    )
+                ],
+                contradictions=[
+                    ContradictionItem(
+                        claim_a="up",
+                        claim_b="down",
+                        paper_ids_a=["a5aa76f9"],
+                        paper_ids_b=["a81d84e8"],
+                    )
+                ],
+            ),
+            input_tokens=1,
+            output_tokens=1,
+        )
+
+
+class TestClusteringIds:
+    async def test_short_ids_resolve_and_a_theme_holds_its_sub_themes_papers(self):
+        themes = await ThematicClusterer(_Scripted(_SHORT_IDS)).cluster(_long_extractions(), "s")
+        assert themes[0].paper_ids == [_LONG[0], _LONG[1]]
+        assert themes[0].sub_themes[1].paper_ids == [_LONG[1]]
+        assert themes[1].paper_ids == [_LONG[2]]
+
+    def test_an_ambiguous_or_unknown_id_resolves_to_no_paper(self):
+        extractions = _long_extractions()
+        twin = "a5aa76f9" + "f" * 24
+        extractions[twin] = extractions[_LONG[0]].model_copy(update={"paper_id": twin})
+        index = _prefix_index(extractions)
+        named = ["a5aa76f9", "a81d84e8", _LONG[2], "zzzzzzzz", "a81d84e8" + "9" * 24, "a81d"]
+        assert _resolve_ids(named, index) == [_LONG[1], _LONG[2]]
+
+    async def test_contradiction_ids_resolve_so_both_sides_reach_the_resolver(self):
+        clusterer = ThematicClusterer(_Scripted())
+        theme = Theme(name="T", description="d", paper_ids=_LONG[:2])
+        consensus, contradictions = await clusterer.detect_contradictions(
+            [theme], _long_extractions()
+        )
+        assert consensus[0].supporting_paper_ids == [_LONG[0]]
+        assert (contradictions[0].paper_ids_a, contradictions[0].paper_ids_b) == (
+            [_LONG[0]],
+            [_LONG[1]],
+        )
+
+
+class TestIncompleteClustering:
+    async def test_an_empty_answer_is_asked_again(self):
+        llm = _Scripted(_EMPTY, _SHORT_IDS)
+        themes = await ThematicClusterer(llm).cluster(_long_extractions(), "s")
+        assert llm.calls == 2
+        assert [t.name for t in themes] == ["AT2 failure", "Niche"]
+
+    async def test_two_empty_answers_fail_the_node(self):
+        llm = _Scripted(_EMPTY, _EMPTY)
+        with pytest.raises(IncompleteClusteringError, match="2 clustering answers"):
+            await ThematicClusterer(llm).cluster(_long_extractions(), "s")
+        assert llm.calls == CLUSTERING_ATTEMPTS
+
+    async def test_one_theme_covering_most_papers_is_still_not_enough(self):
+        one = _answer(ThemeCluster(name="All", description="d", paper_ids=_LONG))
+        with pytest.raises(IncompleteClusteringError):
+            await ThematicClusterer(_Scripted(one, one)).cluster(_long_extractions(), "s")
+
+    async def test_themes_covering_under_half_the_papers_are_asked_again(self):
+        thin = _answer(
+            ThemeCluster(name="A", description="d", paper_ids=["a5aa76f9"]),
+            ThemeCluster(name="B", description="d", paper_ids=["a5aa76f9"]),
+        )
+        llm = _Scripted(thin, _SHORT_IDS)
+        await ThematicClusterer(llm).cluster(_long_extractions(), "s")
+        assert llm.calls == 2

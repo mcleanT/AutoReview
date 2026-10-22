@@ -23,8 +23,9 @@ T = TypeVar("T", bound=BaseModel)
 
 STRUCTURED_TOOL_NAME = "structured_output"
 #: Attempts at a structured call when ``tool_choice`` cannot force the tool (``auto`` does
-#: not guarantee a call, so a turn that answers in prose is re-sent once).
-STRUCTURED_AUTO_ATTEMPTS = 2
+#: not guarantee a call, or a schema-shaped one, so such a turn is re-sent). Three, because
+#: on Sonnet 5.5 about one extraction call in seven came back with an unusable input.
+STRUCTURED_AUTO_ATTEMPTS = 3
 _STRUCTURED_INSTRUCTION = (
     f"Answer by calling the `{STRUCTURED_TOOL_NAME}` tool exactly once with your complete "
     "answer as its input. Do not answer in plain text."
@@ -345,8 +346,10 @@ class ClaudeLLMProvider:
             {"type": "tool", "name": STRUCTURED_TOOL_NAME} if forced else {"type": "auto"}
         )
 
+        # Unforced, an answer may name no tool, or call it with input that is not the
+        # schema (one list field arriving as a pseudo tool call in text); both are asked
+        # again, up to the attempt limit.
         attempts = 1 if forced else STRUCTURED_AUTO_ATTEMPTS
-        tool_block = None
         turns: list[Any] = []
         for attempt in range(1, attempts + 1):
             turns += await self._send(kwargs)
@@ -360,7 +363,23 @@ class ClaudeLLMProvider:
                 None,
             )
             if tool_block is not None:
-                break
+                try:
+                    parsed = self._parse_tool_input(
+                        tool_block.input, response_model, effective_model
+                    )
+                except ValidationError as exc:
+                    if attempt == attempts:
+                        raise
+                    logger.warning(
+                        "llm.generate_structured.invalid_tool_input",
+                        model=effective_model,
+                        response_model=response_model.__name__,
+                        attempt=attempt,
+                        attempts=attempts,
+                        error=str(exc)[:300],
+                    )
+                    continue
+                return self._structured_result(turns, parsed, response_model, model_override)
             if response.stop_reason in ("max_tokens", "refusal"):
                 raise IncompleteLLMOutputError(
                     effective_model, response.stop_reason, f"no {STRUCTURED_TOOL_NAME} call"
@@ -374,22 +393,23 @@ class ClaudeLLMProvider:
                 stop_reason=response.stop_reason,
             )
 
-        if tool_block is None:
-            raise ValueError("No tool use block in response")
+        raise ValueError("No tool use block in response")
 
+    @staticmethod
+    def _parse_tool_input(data: Any, response_model: type[T], model: str) -> T:
+        """The tool input as ``response_model``, decoding fields sent as JSON strings."""
         try:
-            parsed = response_model.model_validate(tool_block.input)
+            return response_model.model_validate(data)
         except ValidationError as exc:
-            repaired = _decode_stringified(tool_block.input, exc)
+            repaired = _decode_stringified(data, exc)
             if repaired is None:
                 raise
             logger.warning(
                 "llm.generate_structured.decoded_stringified_json",
-                model=effective_model,
+                model=model,
                 response_model=response_model.__name__,
             )
-            parsed = response_model.model_validate(repaired)
-        return self._structured_result(turns, parsed, response_model, model_override)
+            return response_model.model_validate(repaired)
 
     @staticmethod
     def _structured_result(
