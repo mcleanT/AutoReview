@@ -237,6 +237,11 @@ def resume(
         "--stop-after",
         help="End after this DAG node; later nodes are skipped and no review text is written",
     ),
+    keep_extractions: bool = typer.Option(
+        False,
+        "--keep-extractions",
+        help="Keep the snapshot's extractions and extract only the papers without one",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable verbose logging"),
 ) -> None:
     """Resume pipeline from a saved snapshot."""
@@ -300,7 +305,12 @@ def resume(
     try:
         kb = asyncio.run(
             run_pipeline(
-                llm=llm, config=config, kb=kb, start_from=start_from, stop_after=stop_after
+                llm=llm,
+                config=config,
+                kb=kb,
+                start_from=start_from,
+                stop_after=stop_after,
+                keep_extractions=keep_extractions,
             )
         )
     except Exception as e:

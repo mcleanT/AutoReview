@@ -34,6 +34,9 @@ def _node_summary(name: str, kb: KnowledgeBase) -> str:
         f"{len(kb.evidence_map.contradictions) if kb.evidence_map else 0} contradictions, "
         f"{len(kb.figures)} figures",
         "gap_search": f"{len(kb.evidence_map.gaps) if kb.evidence_map else 0} gaps identified",
+        "evidence_chains": (
+            f"{len(kb.evidence_map.evidence_chains) if kb.evidence_map else 0} evidence chains"
+        ),
         "draft_outline": (
             f"{len(kb.draft_outline.get('sections', [])) if isinstance(kb.draft_outline, dict) else 0}"  # noqa: E501
             " sections (draft)"
@@ -132,10 +135,18 @@ def build_pipeline(llm: Any, config: DomainConfig) -> tuple[DAGRunner, PipelineN
     dag.add_node(
         "extraction", nodes.extraction, dependencies=["full_text_retrieval"], timeout_seconds=7200
     )
-    dag.add_node("clustering", nodes.clustering, dependencies=["extraction"], timeout_seconds=1200)
+    # Clustering makes one contradiction call per theme; 1200 s ran out on 10 themes
+    # (live 2026-10-22) even before those calls ran concurrently.
+    dag.add_node("clustering", nodes.clustering, dependencies=["extraction"], timeout_seconds=3600)
     dag.add_node("gap_search", nodes.gap_search, dependencies=["clustering"], timeout_seconds=3600)
     dag.add_node(
-        "draft_outline", nodes.draft_outline, dependencies=["gap_search"], timeout_seconds=600
+        "evidence_chains",
+        nodes.evidence_chains,
+        dependencies=["gap_search"],
+        timeout_seconds=3600,
+    )
+    dag.add_node(
+        "draft_outline", nodes.draft_outline, dependencies=["evidence_chains"], timeout_seconds=600
     )
     dag.add_node(
         "contextual_enrichment",
@@ -194,6 +205,7 @@ async def run_pipeline(
     start_from: str | None = None,
     skip_nodes: set[str] | None = None,
     stop_after: str | None = None,
+    keep_extractions: bool = False,
 ) -> KnowledgeBase:
     """Execute the full pipeline.
 
@@ -205,13 +217,23 @@ async def run_pipeline(
         skip_nodes: Optional set of node names to bypass execution.
         stop_after: Optional node name to end with: every node it does not depend on is
             skipped, so no review text is written when it precedes ``assembly``.
+        keep_extractions: Keep the knowledge base's existing extractions and extract only
+            the papers without one.
 
     Returns:
         Updated KnowledgeBase with all results.
     """
     dag, nodes = build_pipeline(llm, config)
+    nodes.keep_extractions = keep_extractions
     if stop_after is not None:
-        after = set(dag.nodes) - dag.upstream_nodes(stop_after)
+        upstream = dag.upstream_nodes(stop_after)
+        if start_from is not None and start_from not in upstream:
+            # A start at or past the stop's last dependency skips everything it would run.
+            raise ValueError(
+                f"Start node '{start_from}' is neither stop node '{stop_after}' "
+                "nor a node it depends on"
+            )
+        after = set(dag.nodes) - upstream
         skip_nodes = (skip_nodes or set()) | after
         kb.add_audit_entry(
             "pipeline", "stop_after", f"Stops after {stop_after}; skips {', '.join(sorted(after))}"

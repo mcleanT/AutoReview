@@ -275,9 +275,12 @@ def _add_navigation(draft: str) -> str:
 class PipelineNodes:
     """Collection of pipeline node functions."""
 
-    def __init__(self, llm: Any, config: DomainConfig) -> None:
+    def __init__(self, llm: Any, config: DomainConfig, keep_extractions: bool = False) -> None:
         self.llm = llm
         self.config = config
+        # Asked for on resume only: a snapshot's extractions may predate the full texts a
+        # resumed full_text_retrieval adds, so keeping them is the caller's decision.
+        self.keep_extractions = keep_extractions
         self._global_tokens = _GlobalTokenAccumulator(
             budget=config.llm.token_budget,
         )
@@ -559,8 +562,8 @@ class PipelineNodes:
 
         mode = self.config.extraction.extraction_mode
         papers = kb.screened_papers
-        if mode not in ("programmatic", "hybrid") and kb.extractions:
-            # A run resumed at this node keeps the papers it already extracted.
+        if self.keep_extractions and mode not in ("programmatic", "hybrid") and kb.extractions:
+            # A resume that asked to keep extractions extracts only the missing papers.
             screened = len(papers)
             papers = [sp for sp in papers if sp.paper.id not in kb.extractions]
             logger.info("extraction.kept_existing", kept=screened - len(papers))
@@ -671,11 +674,9 @@ class PipelineNodes:
             )
 
     async def clustering(self, kb: KnowledgeBase) -> None:
-        """Node: Thematic clustering + contradiction detection + gap analysis + evidence chains."""
-        from autoreview.analysis.evidence_chains import EvidenceChainBuilder
-
+        """Node: Thematic clustering + contradiction detection + gap analysis."""
         tracker = _TokenAccumulator(self.llm, self._global_tokens, node_name="clustering")
-        clusterer = ThematicClusterer(tracker)
+        clusterer = ThematicClusterer(tracker, max_concurrent=self._effective_max_concurrent())
         gap_detector = GapDetector(tracker)
 
         evidence_map = await clusterer.build_evidence_map(
@@ -690,8 +691,43 @@ class PipelineNodes:
         evidence_map.gaps = gaps
         evidence_map.coverage_score = coverage
 
-        # Build evidence chains and enrich contradictions
-        chain_builder = EvidenceChainBuilder(tracker)
+        kb.evidence_map = evidence_map
+
+        # Generate figures from clustering data (sub-step, no LLM calls)
+        from autoreview.figures.generators import generate_all_figures
+
+        kb.figures = generate_all_figures(kb)
+        logger.info("clustering.figures_generated", n_figures=len(kb.figures))
+
+        kb.current_phase = PipelinePhase.CLUSTERING
+        kb.add_audit_entry(
+            "clustering",
+            "complete",
+            f"Themes: {len(evidence_map.themes)}, Gaps: {len(gaps)}, Coverage: {coverage:.2f}",
+            tracker.usage,
+        )
+
+    async def evidence_chains(self, kb: KnowledgeBase) -> None:
+        """Node: evidence chains, enriched contradictions and temporal progressions.
+
+        Only the writing nodes read these, so they run after gap_search rather than inside
+        clustering, where their per-theme calls pushed the node past its time limit (live
+        2026-10-22) and a run stopped after gap_search paid for output it discarded.
+        """
+        from autoreview.analysis.evidence_chains import EvidenceChainBuilder
+
+        if kb.evidence_map is None:
+            kb.add_audit_entry("evidence_chains", "skipped", "No evidence map")
+            return
+        if not self.config.writing.evidence_chains:
+            kb.add_audit_entry("evidence_chains", "skipped", "writing.evidence_chains is off")
+            return
+
+        tracker = _TokenAccumulator(self.llm, self._global_tokens, node_name="evidence_chains")
+        chain_builder = EvidenceChainBuilder(
+            tracker, max_concurrent=self._effective_max_concurrent()
+        )
+        evidence_map = kb.evidence_map
         paper_years: dict[str, int] = {}
         for sp in kb.screened_papers:
             if sp.paper.year:
@@ -717,20 +753,11 @@ class PipelineNodes:
         )
         evidence_map.temporal_progressions = [t.model_dump() for t in progressions]
 
-        kb.evidence_map = evidence_map
-
-        # Generate figures from clustering data (sub-step, no LLM calls)
-        from autoreview.figures.generators import generate_all_figures
-
-        kb.figures = generate_all_figures(kb)
-        logger.info("clustering.figures_generated", n_figures=len(kb.figures))
-
-        kb.current_phase = PipelinePhase.CLUSTERING
         kb.add_audit_entry(
-            "clustering",
+            "evidence_chains",
             "complete",
-            f"Themes: {len(evidence_map.themes)}, Gaps: {len(gaps)}, "
-            f"Coverage: {coverage:.2f}, Chains: {len(chains)}",
+            f"Chains: {len(chains)}, Enriched contradictions: {len(enriched)}, "
+            f"Temporal progressions: {len(progressions)}",
             tracker.usage,
         )
 

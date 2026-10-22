@@ -362,6 +362,13 @@ class ClaudeLLMProvider:
                 ),
                 None,
             )
+            if tool_block is not None and response.stop_reason == "max_tokens":
+                # ``_send`` already re-sent at the model's output limit, so this input was
+                # cut off there; asking again would only cut it off again, and a cut-off
+                # list can still validate as a shorter, silently incomplete answer.
+                raise IncompleteLLMOutputError(
+                    effective_model, "max_tokens", f"{STRUCTURED_TOOL_NAME} input cut off"
+                )
             if tool_block is not None:
                 try:
                     parsed = self._parse_tool_input(

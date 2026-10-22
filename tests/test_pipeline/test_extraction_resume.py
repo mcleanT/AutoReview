@@ -1,4 +1,9 @@
-"""A run resumed at the extraction node extracts only the papers it does not yet have."""
+"""A resume that asks to keep extractions extracts only the papers it does not yet have.
+
+Opt-in (review 2026-10-22): a snapshot's extractions may predate the full texts that a
+resume from full_text_retrieval adds, so keeping them by default would freeze
+abstract-only extractions into the review.
+"""
 
 from __future__ import annotations
 
@@ -38,7 +43,7 @@ async def test_resumed_extraction_keeps_finished_papers_and_extracts_the_rest() 
         sent.append([sp.paper.title for sp in papers])
         return [_extraction(sp.paper.id) for sp in papers], []
 
-    nodes = PipelineNodes(object(), load_config(domain="biomedical"))
+    nodes = PipelineNodes(object(), load_config(domain="biomedical"), keep_extractions=True)
     with patch(
         "autoreview.extraction.extractor.PaperExtractor.extract_batch_safe", extract_batch_safe
     ):
@@ -47,3 +52,22 @@ async def test_resumed_extraction_keeps_finished_papers_and_extracts_the_rest() 
     assert sent == [["failed", "new"]]
     assert set(kb.extractions) == {sp.paper.id for sp in kb.screened_papers}
     assert kb.extractions[done].key_findings[0].claim == "c"
+
+
+async def test_without_asking_every_paper_is_extracted_again() -> None:
+    kb = KnowledgeBase(topic="t", domain="biomedical", output_dir="/tmp/autoreview_test")
+    kb.screened_papers = [_screened(t) for t in ("done", "new")]
+    done = kb.screened_papers[0].paper.id
+    kb.extractions = {done: _extraction(done)}
+    sent: list[list[str]] = []
+
+    async def extract_batch_safe(self, papers):
+        sent.append([sp.paper.title for sp in papers])
+        return [_extraction(sp.paper.id) for sp in papers], []
+
+    with patch(
+        "autoreview.extraction.extractor.PaperExtractor.extract_batch_safe", extract_batch_safe
+    ):
+        await PipelineNodes(object(), load_config(domain="biomedical")).extraction(kb)
+
+    assert sent == [["done", "new"]]

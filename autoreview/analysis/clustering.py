@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import re
 from typing import Any
 
 import structlog
@@ -73,10 +75,15 @@ def _prefix_index(extractions: dict[str, PaperExtraction]) -> dict[str, str | No
     return index
 
 
+#: The prompt's decoration around an id ("[Paper a5aa76f9]"), which an answer may copy.
+_ID_DECORATION = re.compile(r"^\[?\s*(?:paper\s+)?|\s*\]?$", re.IGNORECASE)
+
+
 def _resolve_ids(ids: list[str], index: dict[str, str | None]) -> list[str]:
     """Full paper ids for the ids an answer names, in order, without repeats or unknowns."""
     resolved: list[str] = []
-    for pid in ids:
+    for named in ids:
+        pid = _ID_DECORATION.sub("", named.strip())
         full = index.get(pid[:8])
         if full is not None and full.startswith(pid) and full not in resolved:
             resolved.append(full)
@@ -95,8 +102,9 @@ def _clustering_usable(themes: list[Theme], n_papers: int) -> bool:
 class ThematicClusterer:
     """Clusters findings into themes using LLM-based analysis."""
 
-    def __init__(self, llm: Any) -> None:
+    def __init__(self, llm: Any, max_concurrent: int = 5) -> None:
         self.llm = llm
+        self.max_concurrent = max(1, max_concurrent)
 
     async def cluster(
         self,
@@ -181,46 +189,48 @@ class ThematicClusterer:
         themes: list[Theme],
         extractions: dict[str, PaperExtraction],
     ) -> tuple[list[ConsensusClaim], list[Contradiction]]:
-        """Detect consensus claims and contradictions within each theme."""
-        all_consensus: list[ConsensusClaim] = []
-        all_contradictions: list[Contradiction] = []
-        index = _prefix_index(extractions)
+        """Detect consensus claims and contradictions within each theme.
 
-        for theme in themes:
+        One call per theme, up to ``max_concurrent`` at once: sequential calls over a
+        large corpus outran the clustering node's time limit (live 2026-10-22, about
+        60-130 s per theme). Results keep theme order.
+        """
+        index = _prefix_index(extractions)
+        gate = asyncio.Semaphore(self.max_concurrent)
+
+        async def one(theme: Theme) -> tuple[list[ConsensusClaim], list[Contradiction]]:
             findings_text = _format_theme_findings(theme.paper_ids, extractions)
             if not findings_text:
-                continue
-
+                return [], []
             prompt = build_contradiction_prompt(theme.name, findings_text)
-            response = await self.llm.generate_structured(
-                prompt=prompt,
-                response_model=ContradictionResult,
-                system=CONTRADICTION_SYSTEM_PROMPT,
-            )
+            async with gate:
+                response = await self.llm.generate_structured(
+                    prompt=prompt,
+                    response_model=ContradictionResult,
+                    system=CONTRADICTION_SYSTEM_PROMPT,
+                )
             result: ContradictionResult = response.parsed
 
-            for cc in result.consensus_claims:
-                all_consensus.append(
-                    ConsensusClaim(
-                        claim=cc.claim,
-                        supporting_paper_ids=_resolve_ids(cc.supporting_paper_ids, index),
-                        strength=cc.strength,
-                        evidence_count=cc.evidence_count,
-                    )
+            consensus = [
+                ConsensusClaim(
+                    claim=cc.claim,
+                    supporting_paper_ids=_resolve_ids(cc.supporting_paper_ids, index),
+                    strength=cc.strength,
+                    evidence_count=cc.evidence_count,
                 )
-
+                for cc in result.consensus_claims
+            ]
+            contradictions: list[Contradiction] = []
             for ci in result.contradictions:
                 ids_a = _resolve_ids(ci.paper_ids_a, index)
                 ids_b = _resolve_ids(ci.paper_ids_b, index)
-                side_a = [extractions[pid] for pid in ids_a]
-                side_b = [extractions[pid] for pid in ids_b]
                 resolution = resolve_contradiction(
                     claim_a=ci.claim_a,
                     claim_b=ci.claim_b,
-                    side_a_extractions=side_a,
-                    side_b_extractions=side_b,
+                    side_a_extractions=[extractions[pid] for pid in ids_a],
+                    side_b_extractions=[extractions[pid] for pid in ids_b],
                 )
-                all_contradictions.append(
+                contradictions.append(
                     Contradiction(
                         claim_a=ci.claim_a,
                         claim_b=ci.claim_b,
@@ -235,10 +245,14 @@ class ThematicClusterer:
             logger.info(
                 "contradiction_detection.theme",
                 theme=theme.name,
-                consensus=len(result.consensus_claims),
-                contradictions=len(result.contradictions),
+                consensus=len(consensus),
+                contradictions=len(contradictions),
             )
+            return consensus, contradictions
 
+        per_theme = await asyncio.gather(*(one(theme) for theme in themes))
+        all_consensus = [c for consensus, _ in per_theme for c in consensus]
+        all_contradictions = [c for _, contradictions in per_theme for c in contradictions]
         return all_consensus, all_contradictions
 
     async def build_evidence_map(

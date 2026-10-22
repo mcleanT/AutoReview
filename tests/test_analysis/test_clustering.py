@@ -324,3 +324,49 @@ class TestIncompleteClustering:
         llm = _Scripted(thin, _SHORT_IDS)
         await ThematicClusterer(llm).cluster(_long_extractions(), "s")
         assert llm.calls == 2
+
+
+class TestConcurrentContradictions:
+    async def test_themes_are_checked_side_by_side_up_to_the_limit_in_theme_order(self):
+        """Live 2026-10-22: sequential per-theme calls outran the clustering node's limit."""
+        import asyncio
+
+        class _Slow:
+            def __init__(self) -> None:
+                self.in_flight = 0
+                self.peak = 0
+
+            async def generate_structured(self, prompt, response_model, **kwargs):
+                self.in_flight += 1
+                self.peak = max(self.peak, self.in_flight)
+                # Later themes answer first, so the result order is not the finish order.
+                await asyncio.sleep(0.01 * (7 - int(prompt.split("Theme ")[1][0])))
+                self.in_flight -= 1
+                n = prompt.split("Theme ")[1][0]
+                return LLMStructuredResponse(
+                    parsed=ContradictionResult(
+                        consensus_claims=[
+                            ConsensusClaimResult(
+                                claim=f"claim {n}",
+                                supporting_paper_ids=["a5aa76f9"],
+                                strength="weak",
+                                evidence_count=1,
+                            )
+                        ]
+                    ),
+                    input_tokens=1,
+                    output_tokens=1,
+                )
+
+        llm = _Slow()
+        themes = [Theme(name=f"Theme {i}", description="d", paper_ids=_LONG[:2]) for i in range(6)]
+        consensus, _ = await ThematicClusterer(llm, max_concurrent=3).detect_contradictions(
+            themes, _long_extractions()
+        )
+        assert llm.peak == 3
+        assert [c.claim for c in consensus] == [f"claim {i}" for i in range(6)]
+
+    def test_an_id_copied_with_the_prompt_decoration_still_resolves(self):
+        index = _prefix_index(_long_extractions())
+        named = ["Paper a5aa76f9", "[a81d84e8]", "[Paper 041665a4]", " paper 77c0ffee "]
+        assert _resolve_ids(named, index) == _LONG

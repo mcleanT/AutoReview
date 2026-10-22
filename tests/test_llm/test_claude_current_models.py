@@ -267,6 +267,18 @@ async def test_an_unusable_tool_input_is_asked_again_up_to_the_attempt_limit() -
     assert len(captured) == STRUCTURED_AUTO_ATTEMPTS
 
 
+async def test_a_tool_input_cut_off_at_the_model_limit_is_typed_not_asked_again() -> None:
+    """A cut-off input is re-sent once at the limit, then fails typed; even a cut-off input
+    that validates is refused, since a truncated list reads as a shorter, complete one."""
+    for content in ([_TOOL], [{**_TOOL, "input": {"value": "x", "scores": '{"a": 1'}}]):
+        captured: list[dict[str, Any]] = []
+        provider = _provider("claude-sonnet-5-5", captured, [(content, "max_tokens")])
+        with pytest.raises(IncompleteLLMOutputError, match="input cut off") as exc:
+            await provider.generate_structured("q", _Scores)
+        assert exc.value.stop_reason == "max_tokens"
+        assert [c["max_tokens"] for c in captured] == [mc.THINKING_MIN_MAX_TOKENS, 128_000]
+
+
 @pytest.mark.parametrize("model_cls", [_Answer, _Scores], ids=["json_format", "tool"])
 @pytest.mark.parametrize(("stop", "calls"), [("max_tokens", 2), ("refusal", 1)])
 async def test_a_stopped_structured_turn_is_typed(
