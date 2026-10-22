@@ -43,9 +43,10 @@ SAMPLING_SUPPORT: dict[str, SamplingSupport] = {
     "claude-opus-5": _REJECTED,
     "claude-opus-4-8": _REJECTED,
     "claude-opus-4-7": _REJECTED,
-    # Sonnet 5.x: only default values accepted.
+    # Sonnet 5.x and Haiku 5.5: only default values accepted.
     "claude-sonnet-5-5": _DEFAULT_ONLY,
     "claude-sonnet-5": _DEFAULT_ONLY,
+    "claude-haiku-5-5": _DEFAULT_ONLY,
     # Older models that accept temperature.
     "claude-opus-4-6": _ACCEPTED,
     "claude-opus-4-5": _ACCEPTED,
@@ -109,3 +110,52 @@ def sampling_params(
             "llm.sampling.omitted", model=model, support=support.value, omitted=sorted(requested)
         )
     return {}
+
+
+# --- Forced tool use -----------------------------------------------------------------------
+#
+# Claude Fable 5.1 / Mythos 5.1 / Opus 5.5 / Sonnet 5.5 return HTTP 400 ("tool_choice: type
+# "tool" and "any" are not supported for this model") for a forced ``tool_choice``. Forced
+# use is sent only to a model known to accept it; any other model gets ``auto`` plus an
+# instruction naming the tool, which every model accepts.
+FORCED_TOOL_CHOICE_REJECTED: frozenset[str] = frozenset(
+    {"claude-fable-5-1", "claude-mythos-5-1", "claude-opus-5-5", "claude-sonnet-5-5"}
+)
+
+
+def forced_tool_choice_supported(model: str) -> bool:
+    base = normalize_model_id(model)
+    return base in SAMPLING_SUPPORT and base not in FORCED_TOOL_CHOICE_REJECTED
+
+
+# --- Output ceiling on always-thinking models ----------------------------------------------
+#
+# These models think adaptively when the request omits ``thinking``, and thinking tokens
+# count toward ``max_tokens``: a 2048- or 4096-token ceiling sized for a non-thinking model
+# is spent before any answer is written (``stop_reason == "max_tokens"`` with no text or
+# tool call). Opus 4.7 / 4.8 run without thinking when it is omitted, so they keep the
+# caller's value. An unrecognised model gets the floor too: raising a ceiling costs nothing
+# unless the tokens are used, while a ceiling too low fails the call.
+THINKING_BY_DEFAULT: frozenset[str] = frozenset(
+    {
+        "claude-fable-5-1",
+        "claude-fable-5",
+        "claude-mythos-5-1",
+        "claude-mythos-5",
+        "claude-opus-5-5",
+        "claude-opus-5",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5",
+        "claude-haiku-5-5",
+    }
+)
+#: Minimum ``max_tokens`` for a model that thinks by default (kept non-streaming).
+THINKING_MIN_MAX_TOKENS = 16_000
+
+
+def min_max_tokens(model: str) -> int:
+    """The smallest ``max_tokens`` worth sending to *model* (0 = no floor)."""
+    base = normalize_model_id(model)
+    if base in THINKING_BY_DEFAULT or base not in SAMPLING_SUPPORT:
+        return THINKING_MIN_MAX_TOKENS
+    return 0

@@ -1,0 +1,173 @@
+"""ClaudeLLMProvider on current models: forced tool use, thinking blocks, output ceilings.
+
+Requests go through the real Anthropic SDK with only the HTTP transport replaced, so the
+assertions are on the JSON body the API would receive and on how real response shapes
+(a leading ``thinking`` block, ``stop_reason`` values) are read back.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from typing import Any
+
+import anthropic
+import httpx
+import pytest
+from pydantic import BaseModel
+
+from autoreview.llm import model_capabilities as mc
+from autoreview.llm.claude import (
+    STRUCTURED_AUTO_ATTEMPTS,
+    STRUCTURED_TOOL_NAME,
+    ClaudeLLMProvider,
+    IncompleteLLMOutputError,
+)
+
+
+class _Answer(BaseModel):
+    value: str
+
+
+_THINKING = {"type": "thinking", "thinking": "", "signature": "sig"}
+_TOOL = {"type": "tool_use", "id": "toolu_1", "name": STRUCTURED_TOOL_NAME, "input": {"value": "x"}}
+
+
+def _body(model: str, content: list[dict[str, Any]], stop_reason: str = "end_turn") -> dict:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": None,
+        "usage": {"input_tokens": 3, "output_tokens": 2},
+    }
+
+
+def _provider(
+    model: str,
+    captured: list[dict[str, Any]],
+    replies: list[tuple[list[dict[str, Any]], str]],
+) -> ClaudeLLMProvider:
+    """A provider whose n-th request gets ``replies[n]`` (content, stop_reason)."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured.append(body)
+        content, stop = replies[min(len(captured), len(replies)) - 1]
+        return httpx.Response(200, json=_body(body["model"], content, stop))
+
+    provider = ClaudeLLMProvider(model=model, api_key="test-key")
+    provider.client = anthropic.AsyncAnthropic(
+        api_key="test-key",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    return provider
+
+
+NO_FORCED = ["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1"]
+FORCED_OK = ["claude-sonnet-4-6", "claude-sonnet-4-20250514", "claude-opus-5", "claude-haiku-4-5"]
+
+
+@pytest.mark.parametrize("model", NO_FORCED)
+async def test_structured_call_never_forces_the_tool_on_models_that_reject_it(model: str) -> None:
+    captured: list[dict[str, Any]] = []
+    provider = _provider(model, captured, [([_THINKING, _TOOL], "tool_use")])
+    result = await provider.generate_structured("q", _Answer, system="sys")
+    assert result.parsed.value == "x"
+    assert captured[0]["tool_choice"] == {"type": "auto"}
+    system_text = captured[0]["system"][0]["text"]
+    assert system_text.startswith("sys") and STRUCTURED_TOOL_NAME in system_text
+
+
+@pytest.mark.parametrize("model", FORCED_OK)
+async def test_structured_call_still_forces_the_tool_where_accepted(model: str) -> None:
+    captured: list[dict[str, Any]] = []
+    provider = _provider(model, captured, [([_TOOL], "tool_use")])
+    await provider.generate_structured("q", _Answer, system="sys")
+    assert captured[0]["tool_choice"] == {"type": "tool", "name": STRUCTURED_TOOL_NAME}
+    assert captured[0]["system"][0]["text"] == "sys"
+
+
+def test_an_unknown_model_is_never_sent_forced_tool_use() -> None:
+    assert not mc.forced_tool_choice_supported("claude-next-9")
+    assert not mc.forced_tool_choice_supported("claude-sonnet-5-5[1m]")
+
+
+async def test_a_prose_answer_is_resent_once_then_refused() -> None:
+    captured: list[dict[str, Any]] = []
+    prose = ([_THINKING, {"type": "text", "text": "Here is the answer..."}], "end_turn")
+    provider = _provider("claude-sonnet-5-5", captured, [prose, ([_TOOL], "tool_use")])
+    result = await provider.generate_structured("q", _Answer)
+    assert result.parsed.value == "x"
+    assert len(captured) == 2
+
+    captured.clear()
+    provider = _provider("claude-sonnet-5-5", captured, [prose])
+    with pytest.raises(ValueError, match="No tool use block"):
+        await provider.generate_structured("q", _Answer)
+    assert len(captured) == STRUCTURED_AUTO_ATTEMPTS
+
+
+@pytest.mark.parametrize("stop", ["max_tokens", "refusal"])
+async def test_a_stopped_structured_turn_is_typed_and_not_resent(stop: str) -> None:
+    captured: list[dict[str, Any]] = []
+    provider = _provider("claude-sonnet-5-5", captured, [([_THINKING], stop)])
+    with pytest.raises(IncompleteLLMOutputError) as exc:
+        await provider.generate_structured("q", _Answer)
+    assert exc.value.stop_reason == stop
+    assert len(captured) == 1
+
+
+async def test_text_is_read_from_text_blocks_not_the_leading_thinking_block() -> None:
+    captured: list[dict[str, Any]] = []
+    content = [_THINKING, {"type": "text", "text": "hel"}, {"type": "text", "text": "lo"}]
+    provider = _provider("claude-sonnet-5-5", captured, [(content, "end_turn")])
+    result = await provider.generate("q")
+    assert result.content == "hello"
+
+
+@pytest.mark.parametrize("stop", ["max_tokens", "refusal"])
+async def test_a_text_turn_with_no_text_is_typed(stop: str) -> None:
+    provider = _provider("claude-sonnet-5-5", [], [([_THINKING], stop)])
+    with pytest.raises(IncompleteLLMOutputError):
+        await provider.generate("q")
+
+
+Call = Callable[[ClaudeLLMProvider], Any]
+CALLS: list[tuple[str, Call, list[dict[str, Any]]]] = [
+    ("generate", lambda p: p.generate("q", max_tokens=2048), [{"type": "text", "text": "a"}]),
+    ("structured", lambda p: p.generate_structured("q", _Answer, max_tokens=2048), [_TOOL]),
+]
+
+
+@pytest.mark.parametrize(("name", "call", "content"), CALLS, ids=[c[0] for c in CALLS])
+@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-opus-5-5", "claude-next-9"])
+async def test_thinking_models_get_the_output_floor(
+    name: str, call: Call, content: list[dict[str, Any]], model: str
+) -> None:
+    captured: list[dict[str, Any]] = []
+    await call(_provider(model, captured, [(content, "end_turn")]))
+    assert captured[0]["max_tokens"] == mc.THINKING_MIN_MAX_TOKENS
+
+
+@pytest.mark.parametrize(("name", "call", "content"), CALLS, ids=[c[0] for c in CALLS])
+@pytest.mark.parametrize("model", ["claude-sonnet-4-6", "claude-opus-4-8", "claude-haiku-4-5"])
+async def test_non_thinking_models_keep_the_callers_ceiling(
+    name: str, call: Call, content: list[dict[str, Any]], model: str
+) -> None:
+    captured: list[dict[str, Any]] = []
+    await call(_provider(model, captured, [(content, "end_turn")]))
+    assert captured[0]["max_tokens"] == 2048
+
+
+async def test_a_ceiling_above_the_floor_is_kept() -> None:
+    captured: list[dict[str, Any]] = []
+    provider = _provider(
+        "claude-sonnet-5-5", captured, [([{"type": "text", "text": "a"}], "end_turn")]
+    )
+    await provider.generate("q", max_tokens=20_000)
+    assert captured[0]["max_tokens"] == 20_000

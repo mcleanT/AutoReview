@@ -8,11 +8,48 @@ import structlog
 from pydantic import BaseModel
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
-from autoreview.llm.model_capabilities import sampling_params
+from autoreview.llm.model_capabilities import (
+    forced_tool_choice_supported,
+    min_max_tokens,
+    sampling_params,
+)
 from autoreview.llm.provider import LLMResponse, LLMStructuredResponse
 
 logger = structlog.get_logger()
 T = TypeVar("T", bound=BaseModel)
+
+STRUCTURED_TOOL_NAME = "structured_output"
+#: Attempts at a structured call when ``tool_choice`` cannot force the tool (``auto`` does
+#: not guarantee a call, so a turn that answers in prose is re-sent once).
+STRUCTURED_AUTO_ATTEMPTS = 2
+_STRUCTURED_INSTRUCTION = (
+    f"Answer by calling the `{STRUCTURED_TOOL_NAME}` tool exactly once with your complete "
+    "answer as its input. Do not answer in plain text."
+)
+
+
+class IncompleteLLMOutputError(RuntimeError):
+    """The model stopped without a usable answer (``max_tokens`` with nothing written, or a
+    ``refusal``). Not retried: the identical request stops the same way."""
+
+    def __init__(self, model: str, stop_reason: str | None, detail: str) -> None:
+        super().__init__(f"{model} stopped with stop_reason={stop_reason!r}: {detail}")
+        self.model = model
+        self.stop_reason = stop_reason
+
+
+def _max_tokens(model: str, requested: int) -> int:
+    floor = min_max_tokens(model)
+    if requested < floor:
+        logger.debug("llm.max_tokens.floored", model=model, requested=requested, applied=floor)
+        return floor
+    return requested
+
+
+def _text(response: Any) -> str:
+    """The answer text: every ``text`` block, in order. A thinking model's first block is a
+    ``thinking`` block, so ``content[0]`` is not the answer."""
+    return "".join(b.text for b in response.content if getattr(b, "type", None) == "text")
 
 
 class ClaudeLLMProvider:
@@ -53,7 +90,10 @@ class ClaudeLLMProvider:
         messages = [{"role": "user", "content": prompt}]
         kwargs: dict[str, Any] = {
             "model": effective_model,
-            "max_tokens": max_tokens if max_tokens is not None else self.max_tokens_generate,
+            "max_tokens": _max_tokens(
+                effective_model,
+                max_tokens if max_tokens is not None else self.max_tokens_generate,
+            ),
             "messages": messages,
             **sampling_params(effective_model, temperature=temperature),
         }
@@ -67,8 +107,12 @@ class ClaudeLLMProvider:
         cache_creation = getattr(response.usage, "cache_creation_input_tokens", 0) or 0
         cache_read = getattr(response.usage, "cache_read_input_tokens", 0) or 0
 
+        text = _text(response)
+        if not text and response.stop_reason in ("max_tokens", "refusal"):
+            raise IncompleteLLMOutputError(effective_model, response.stop_reason, "no text written")
+
         result = LLMResponse(
-            content=response.content[0].text if response.content else "",
+            content=text,
             input_tokens=response.usage.input_tokens,
             output_tokens=response.usage.output_tokens,
             cache_creation_input_tokens=cache_creation,
@@ -107,34 +151,60 @@ class ClaudeLLMProvider:
         messages = [{"role": "user", "content": prompt}]
         kwargs: dict[str, Any] = {
             "model": effective_model,
-            "max_tokens": max_tokens if max_tokens is not None else self.max_tokens_structured,
+            "max_tokens": _max_tokens(
+                effective_model,
+                max_tokens if max_tokens is not None else self.max_tokens_structured,
+            ),
             "messages": messages,
             **sampling_params(effective_model, temperature=temperature),
         }
+        forced = forced_tool_choice_supported(effective_model)
+        if not forced:
+            system = f"{system}\n\n{_STRUCTURED_INSTRUCTION}" if system else _STRUCTURED_INSTRUCTION
         if system:
             kwargs["system"] = [
                 {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
             ]
 
-        # Use Anthropic's native JSON schema output
         schema = response_model.model_json_schema()
         kwargs["tools"] = [
             {
-                "name": "structured_output",
+                "name": STRUCTURED_TOOL_NAME,
                 "description": f"Return a {response_model.__name__} object",
                 "input_schema": schema,
             }
         ]
-        kwargs["tool_choice"] = {"type": "tool", "name": "structured_output"}
+        # Forced where the model accepts it; otherwise ``auto`` with the instruction above.
+        kwargs["tool_choice"] = (
+            {"type": "tool", "name": STRUCTURED_TOOL_NAME} if forced else {"type": "auto"}
+        )
 
-        response = await self.client.messages.create(**kwargs)
-
-        # Extract the tool use block
+        attempts = 1 if forced else STRUCTURED_AUTO_ATTEMPTS
         tool_block = None
-        for block in response.content:
-            if block.type == "tool_use":
-                tool_block = block
+        for attempt in range(1, attempts + 1):
+            response = await self.client.messages.create(**kwargs)
+            tool_block = next(
+                (
+                    b
+                    for b in response.content
+                    if b.type == "tool_use" and b.name == STRUCTURED_TOOL_NAME
+                ),
+                None,
+            )
+            if tool_block is not None:
                 break
+            if response.stop_reason in ("max_tokens", "refusal"):
+                raise IncompleteLLMOutputError(
+                    effective_model, response.stop_reason, f"no {STRUCTURED_TOOL_NAME} call"
+                )
+            logger.warning(
+                "llm.generate_structured.no_tool_call",
+                model=effective_model,
+                response_model=response_model.__name__,
+                attempt=attempt,
+                attempts=attempts,
+                stop_reason=response.stop_reason,
+            )
 
         if tool_block is None:
             raise ValueError("No tool use block in response")
