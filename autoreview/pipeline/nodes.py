@@ -562,6 +562,11 @@ class PipelineNodes:
 
         mode = self.config.extraction.extraction_mode
         papers = kb.screened_papers
+        if not self.keep_extractions and kb.extractions:
+            # Extracted again from scratch: a paper that fails now has no extraction, rather
+            # than silently keeping one that may predate its full text.
+            logger.info("extraction.discarded_existing", discarded=len(kb.extractions))
+            kb.extractions = {}
         if self.keep_extractions and mode not in ("programmatic", "hybrid") and kb.extractions:
             # A resume that asked to keep extractions extracts only the missing papers.
             screened = len(papers)

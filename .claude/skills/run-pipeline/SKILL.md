@@ -136,7 +136,7 @@ ls -t {output_dir}/snapshots/*.json | head -5
 
 ```
 query_expansion → search → screening → full_text_retrieval → extraction →
-clustering → gap_search → draft_outline → contextual_enrichment →
+clustering → gap_search → evidence_chains → draft_outline → contextual_enrichment →
 corpus_expansion → final_outline → narrative_planning → citation_selection →
 section_writing → passage_search → assembly → final_polish
 ```

@@ -55,15 +55,16 @@ async def test_resumed_extraction_keeps_finished_papers_and_extracts_the_rest() 
 
 
 async def test_without_asking_every_paper_is_extracted_again() -> None:
+    """A paper whose new extraction fails has none, not the snapshot's possibly stale one."""
     kb = KnowledgeBase(topic="t", domain="biomedical", output_dir="/tmp/autoreview_test")
     kb.screened_papers = [_screened(t) for t in ("done", "new")]
-    done = kb.screened_papers[0].paper.id
+    done, new = (sp.paper.id for sp in kb.screened_papers)
     kb.extractions = {done: _extraction(done)}
     sent: list[list[str]] = []
 
     async def extract_batch_safe(self, papers):
         sent.append([sp.paper.title for sp in papers])
-        return [_extraction(sp.paper.id) for sp in papers], []
+        return [_extraction(sp.paper.id) for sp in papers if sp.paper.title == "new"], []
 
     with patch(
         "autoreview.extraction.extractor.PaperExtractor.extract_batch_safe", extract_batch_safe
@@ -71,3 +72,4 @@ async def test_without_asking_every_paper_is_extracted_again() -> None:
         await PipelineNodes(object(), load_config(domain="biomedical")).extraction(kb)
 
     assert sent == [["done", "new"]]
+    assert set(kb.extractions) == {new}

@@ -470,8 +470,62 @@ async def test_an_empty_json_text_is_an_absent_field_and_bad_text_is_refused() -
         )
         assert result.parsed.scores == {}
     for bad in ("not json", '["a list"]', '{"clarity": "high"}'):
+        captured: list[dict[str, Any]] = []
         with pytest.raises(ValidationError):
-            await _provider("claude-sonnet-5-5", [], answer(bad)).generate_structured("q", _Scores)
+            await _provider("claude-sonnet-5-5", captured, answer(bad)).generate_structured(
+                "q", _Scores
+            )
+        # Asked again up to the attempt limit, as the tool path it replaces was.
+        assert len(captured) == STRUCTURED_AUTO_ATTEMPTS
+
+
+async def test_bad_json_text_is_asked_again_and_a_good_second_answer_is_kept() -> None:
+    def text(scores: str) -> tuple[list[dict[str, Any]], str]:
+        return (
+            [{"type": "text", "text": json.dumps({"value": "x", "scores": scores})}],
+            "end_turn",
+        )
+
+    captured: list[dict[str, Any]] = []
+    provider = _provider("claude-sonnet-5-5", captured, [text("{oops"), text('{"clarity": 7}')])
+    result = await provider.generate_structured("q", _Scores)
+    assert result.parsed.scores == {"clarity": 7.0} and len(captured) == 2
+    assert (result.input_tokens, result.output_tokens) == (6, 4)
+
+
+class _Required(BaseModel):
+    scores: dict[str, float]
+
+
+async def test_a_required_texted_field_is_never_invited_empty_and_empty_is_refused() -> None:
+    """Review 2026-10-22: a blank score map must not read as a measured empty one."""
+    from autoreview.llm.claude import _text_open_objects
+
+    sent, _ = _text_open_objects(_Required.model_json_schema())
+    assert "empty" not in sent["properties"]["scores"]["description"]
+    assert sent["required"] == ["scores"]
+    reply = [([{"type": "text", "text": json.dumps({"scores": ""})}], "end_turn")]
+    with pytest.raises(ValidationError, match="scores"):
+        await _provider("claude-sonnet-5-5", [], reply).generate_structured("q", _Required)
+
+
+@pytest.mark.parametrize("stop", ["model_context_window_exceeded", "pause_turn", None])
+async def test_a_tool_answer_after_any_other_stop_reason_is_typed(stop: str | None) -> None:
+    """Only tool_use / end_turn / stop_sequence end a whole tool answer."""
+    for model, model_cls in (("claude-sonnet-4-6", _Answer), ("claude-sonnet-5-5", _Rows)):
+        provider = _provider(model, [], [([_TOOL], stop)])
+        with pytest.raises(IncompleteLLMOutputError, match="input cut off"):
+            await provider.generate_structured("q", model_cls)
+
+
+def test_the_evaluation_score_models_ride_the_json_format_too() -> None:
+    from autoreview.llm.claude import _text_open_objects
+    from autoreview.llm.prompts.evaluation import SynthesisScoreResult, WritingQualityResult
+
+    for model_cls in (SynthesisScoreResult, WritingQualityResult):
+        schema = model_cls.model_json_schema()
+        assert not schema_is_closed(schema)
+        assert _text_open_objects(schema) is not None, model_cls.__name__
 
 
 def test_paper_extraction_is_sent_through_the_json_format() -> None:

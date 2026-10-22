@@ -32,6 +32,9 @@ _STRUCTURED_INSTRUCTION = (
 )
 
 
+#: The stop reasons after which a structured tool call is a whole answer.
+_TOOL_ANSWER_STOP_REASONS = frozenset({"tool_use", "end_turn", "stop_sequence"})
+
 #: The largest ceiling the SDK sends unstreamed: it refuses a request it expects to take
 #: over 10 minutes, estimating 128k output tokens per hour.
 NON_STREAMED_MAX_TOKENS = 128_000 * 600 // 3600
@@ -189,10 +192,8 @@ def _text_open_objects(schema: dict[str, Any]) -> tuple[dict[str, Any], frozense
     sent = copy.deepcopy(schema)
     for name in texted:
         node = sent["properties"][name]
-        hint = (
-            'The JSON text of an object, for example {"key": "value"}; '
-            "an empty string when there is nothing to report."
-        )
+        # No invitation to leave it empty: for a score map, empty reads as measured.
+        hint = 'The JSON text of an object, for example {"key": "value"}.'
         description = node.get("description")
         sent["properties"][name] = {
             "type": "string",
@@ -396,16 +397,35 @@ class ClaudeLLMProvider:
             kwargs["output_config"] = {
                 "format": {"type": "json_schema", "schema": anthropic.transform_schema(json_schema)}
             }
-            turns = await self._send(kwargs)
-            response = turns[-1]
-            if response.stop_reason in ("max_tokens", "refusal"):
-                raise IncompleteLLMOutputError(effective_model, response.stop_reason, "no JSON")
-            if texted:
-                data = _untext_open_objects(json.loads(_text(response)), texted)
-                parsed = response_model.model_validate(data)
-            else:
-                parsed = response_model.model_validate_json(_text(response))
-            return self._structured_result(turns, parsed, response_model, model_override)
+            # A texted property can still hold text that is not its object; that answer is
+            # asked again up to the attempt limit, as on the tool path it replaces. The JSON
+            # format guarantees the rest of the shape, so a closed schema is asked once.
+            attempts = STRUCTURED_AUTO_ATTEMPTS if texted else 1
+            turns = []
+            for attempt in range(1, attempts + 1):
+                turns += await self._send(kwargs)
+                response = turns[-1]
+                if response.stop_reason in ("max_tokens", "refusal"):
+                    raise IncompleteLLMOutputError(effective_model, response.stop_reason, "no JSON")
+                try:
+                    if texted:
+                        data = _untext_open_objects(json.loads(_text(response)), texted)
+                        parsed = response_model.model_validate(data)
+                    else:
+                        parsed = response_model.model_validate_json(_text(response))
+                except ValueError as exc:  # ValidationError and JSONDecodeError alike
+                    if attempt == attempts:
+                        raise
+                    logger.warning(
+                        "llm.generate_structured.invalid_json_text",
+                        model=effective_model,
+                        response_model=response_model.__name__,
+                        attempt=attempt,
+                        attempts=attempts,
+                        error=str(exc)[:300],
+                    )
+                    continue
+                return self._structured_result(turns, parsed, response_model, model_override)
 
         kwargs["tools"] = [
             {
@@ -435,12 +455,15 @@ class ClaudeLLMProvider:
                 ),
                 None,
             )
-            if tool_block is not None and response.stop_reason == "max_tokens":
-                # ``_send`` already re-sent at the model's output limit, so this input was
-                # cut off there; asking again would only cut it off again, and a cut-off
-                # list can still validate as a shorter, silently incomplete answer.
+            if tool_block is not None and response.stop_reason not in _TOOL_ANSWER_STOP_REASONS:
+                # Cut off (``max_tokens`` after ``_send``'s re-send at the model's limit, where
+                # that limit is known) or stopped for any other reason: asking again would cut
+                # it off again, and a cut-off list can still validate as a shorter, silently
+                # incomplete answer.
                 raise IncompleteLLMOutputError(
-                    effective_model, "max_tokens", f"{STRUCTURED_TOOL_NAME} input cut off"
+                    effective_model,
+                    response.stop_reason,
+                    f"{STRUCTURED_TOOL_NAME} input cut off",
                 )
             if tool_block is not None:
                 try:
