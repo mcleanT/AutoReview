@@ -193,6 +193,7 @@ async def run_pipeline(
     kb: KnowledgeBase,
     start_from: str | None = None,
     skip_nodes: set[str] | None = None,
+    stop_after: str | None = None,
 ) -> KnowledgeBase:
     """Execute the full pipeline.
 
@@ -202,11 +203,19 @@ async def run_pipeline(
         kb: KnowledgeBase (initial or restored from snapshot).
         start_from: Optional node name to resume from.
         skip_nodes: Optional set of node names to bypass execution.
+        stop_after: Optional node name to end with: every node it does not depend on is
+            skipped, so no review text is written when it precedes ``assembly``.
 
     Returns:
         Updated KnowledgeBase with all results.
     """
     dag, nodes = build_pipeline(llm, config)
+    if stop_after is not None:
+        after = set(dag.nodes) - dag.upstream_nodes(stop_after)
+        skip_nodes = (skip_nodes or set()) | after
+        kb.add_audit_entry(
+            "pipeline", "stop_after", f"Stops after {stop_after}; skips {', '.join(sorted(after))}"
+        )
 
     pipeline_started = datetime.now(UTC).isoformat()
     node_records: dict[str, dict[str, Any]] = {}

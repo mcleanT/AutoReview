@@ -205,6 +205,20 @@ class DAGRunner:
 
         return visited
 
+    def upstream_nodes(self, stop: str) -> set[str]:
+        """A node and every node it depends on, directly or not."""
+        if stop not in self.nodes:
+            raise ValueError(f"Stop node '{stop}' not found")
+        visited: set[str] = set()
+        queue = [stop]
+        while queue:
+            current = queue.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            queue.extend(self.nodes[current].dependencies)
+        return visited
+
     async def execute(
         self,
         context: Any,
