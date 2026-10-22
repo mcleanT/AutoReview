@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import copy
+import json
 import os
 from typing import Any, TypeVar
 
 import anthropic
 import structlog
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from autoreview.llm.model_capabilities import (
@@ -50,6 +52,110 @@ def _text(response: Any) -> str:
     """The answer text: every ``text`` block, in order. A thinking model's first block is a
     ``thinking`` block, so ``content[0]`` is not the answer."""
     return "".join(b.text for b in response.content if getattr(b, "type", None) == "text")
+
+
+def schema_is_closed(schema: dict[str, Any]) -> bool:
+    """Whether every object in *schema* lists its properties and admits no others.
+
+    The API's JSON output format closes every object (``transform_schema`` sets
+    ``additionalProperties: false``), so a free-form ``dict`` field would be forced empty
+    there and read as "no scores" rather than "not measured". Such a schema keeps the tool
+    path."""
+    defs = schema.get("$defs", {})
+    seen: set[str] = set()
+
+    def closed(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return True
+        ref = node.get("$ref")
+        if ref is not None:
+            name = ref.rsplit("/", 1)[-1]
+            if name in seen:
+                return True
+            seen.add(name)
+            return closed(defs.get(name, {}))
+        is_object = node.get("type") == "object" or "properties" in node
+        if is_object and (
+            "properties" not in node or node.get("additionalProperties") not in (None, False)
+        ):
+            return False
+        children = [
+            *(node.get("properties") or {}).values(),
+            node.get("items"),
+            *(node.get("prefixItems") or []),
+        ]
+        for key in ("anyOf", "allOf", "oneOf"):
+            children.extend(node.get(key) or [])
+        return all(closed(c) for c in children)
+
+    return closed(schema)
+
+
+def schema_is_recursive(schema: dict[str, Any]) -> bool:
+    """Whether a definition in *schema* reaches itself through ``$ref``.
+
+    The API's JSON output format refuses self- or mutually-referencing definitions with a
+    400 ("Circular reference detected", live 2026-10-22 on ``ReviewOutline``), so such a
+    schema keeps the tool path."""
+    defs = schema.get("$defs", {})
+    done: set[str] = set()
+
+    def reaches_itself(node: Any, path: tuple[str, ...]) -> bool:
+        if isinstance(node, list):
+            return any(reaches_itself(c, path) for c in node)
+        if not isinstance(node, dict):
+            return False
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            name = ref.rsplit("/", 1)[-1]
+            if name in path:
+                return True
+            if name in done:
+                return False
+            found = reaches_itself(defs.get(name, {}), (*path, name))
+            done.add(name)
+            return found
+        return any(reaches_itself(v, path) for k, v in node.items() if k != "$defs")
+
+    return reaches_itself(schema, ())
+
+
+#: Pydantic error types meaning "a list or an object was expected here".
+_CONTAINER_ERROR_TYPES = frozenset(
+    {"list_type", "dict_type", "model_type", "model_attributes_type", "tuple_type", "set_type"}
+)
+
+
+def _decode_stringified(data: Any, exc: ValidationError) -> Any | None:
+    """A copy of tool input *data* in which each string standing where a list or object was
+    expected is replaced by its JSON decoding; ``None`` when no such string decodes to one.
+
+    Seen live (Sonnet 5.5 with ``auto`` tool choice, 2026-10-22): ``pubmed_queries`` arrived
+    as the JSON text of a list. Only the field's own value is decoded, and the result is
+    validated again, so anything that is not that list or object still fails."""
+    repaired = copy.deepcopy(data)
+    changed = False
+    for err in exc.errors():
+        raw = err.get("input")
+        if err.get("type") not in _CONTAINER_ERROR_TYPES or not isinstance(raw, str):
+            continue
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(value, (list, dict)):
+            continue
+        *parents, last = err["loc"]
+        node = repaired
+        try:
+            for key in parents:
+                node = node[key]
+            if node[last] == raw:
+                node[last] = value
+                changed = True
+        except (KeyError, IndexError, TypeError):
+            continue
+    return repaired if changed else None
 
 
 class ClaudeLLMProvider:
@@ -158,15 +264,30 @@ class ClaudeLLMProvider:
             "messages": messages,
             **sampling_params(effective_model, temperature=temperature),
         }
+        schema = response_model.model_json_schema()
         forced = forced_tool_choice_supported(effective_model)
-        if not forced:
+        # Where the tool cannot be forced, a closed, non-recursive schema goes through the
+        # API's JSON output format, which guarantees schema-shaped JSON; an open one (a
+        # free-form dict field) or a recursive one keeps ``auto`` tool use plus an
+        # instruction naming the tool.
+        json_format = not forced and schema_is_closed(schema) and not schema_is_recursive(schema)
+        if not forced and not json_format:
             system = f"{system}\n\n{_STRUCTURED_INSTRUCTION}" if system else _STRUCTURED_INSTRUCTION
         if system:
             kwargs["system"] = [
                 {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
             ]
 
-        schema = response_model.model_json_schema()
+        if json_format:
+            kwargs["output_config"] = {
+                "format": {"type": "json_schema", "schema": anthropic.transform_schema(schema)}
+            }
+            response = await self.client.messages.create(**kwargs)
+            if response.stop_reason in ("max_tokens", "refusal"):
+                raise IncompleteLLMOutputError(effective_model, response.stop_reason, "no JSON")
+            parsed = response_model.model_validate_json(_text(response))
+            return self._structured_result(response, parsed, response_model, model_override)
+
         kwargs["tools"] = [
             {
                 "name": STRUCTURED_TOOL_NAME,
@@ -209,8 +330,27 @@ class ClaudeLLMProvider:
         if tool_block is None:
             raise ValueError("No tool use block in response")
 
-        parsed = response_model.model_validate(tool_block.input)
+        try:
+            parsed = response_model.model_validate(tool_block.input)
+        except ValidationError as exc:
+            repaired = _decode_stringified(tool_block.input, exc)
+            if repaired is None:
+                raise
+            logger.warning(
+                "llm.generate_structured.decoded_stringified_json",
+                model=effective_model,
+                response_model=response_model.__name__,
+            )
+            parsed = response_model.model_validate(repaired)
+        return self._structured_result(response, parsed, response_model, model_override)
 
+    @staticmethod
+    def _structured_result(
+        response: Any,
+        parsed: BaseModel,
+        response_model: type[BaseModel],
+        model_override: str | None,
+    ) -> LLMStructuredResponse:
         cache_creation = getattr(response.usage, "cache_creation_input_tokens", 0) or 0
         cache_read = getattr(response.usage, "cache_read_input_tokens", 0) or 0
 

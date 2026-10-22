@@ -14,7 +14,7 @@ from typing import Any
 import anthropic
 import httpx
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from autoreview.llm import model_capabilities as mc
 from autoreview.llm.claude import (
@@ -22,6 +22,8 @@ from autoreview.llm.claude import (
     STRUCTURED_TOOL_NAME,
     ClaudeLLMProvider,
     IncompleteLLMOutputError,
+    schema_is_closed,
+    schema_is_recursive,
 )
 
 
@@ -29,8 +31,33 @@ class _Answer(BaseModel):
     value: str
 
 
+class _Scores(BaseModel):
+    """An open schema: a free-form dict field the JSON output format would force empty."""
+
+    value: str
+    scores: dict[str, float] = {}
+
+
+class _Queries(BaseModel):
+    pubmed_queries: list[str]
+    note: str = ""
+
+
+class _Section(BaseModel):
+    """Self-referencing, like AutoReview's OutlineSection."""
+
+    value: str
+    subsections: list[_Section] = []
+
+
+class _Outline(BaseModel):
+    value: str
+    sections: list[_Section] = []
+
+
 _THINKING = {"type": "thinking", "thinking": "", "signature": "sig"}
 _TOOL = {"type": "tool_use", "id": "toolu_1", "name": STRUCTURED_TOOL_NAME, "input": {"value": "x"}}
+_JSON = {"type": "text", "text": '{"value": "x"}'}
 
 
 def _body(model: str, content: list[dict[str, Any]], stop_reason: str = "end_turn") -> dict:
@@ -73,12 +100,30 @@ FORCED_OK = ["claude-sonnet-4-6", "claude-sonnet-4-20250514", "claude-opus-5", "
 
 
 @pytest.mark.parametrize("model", NO_FORCED)
-async def test_structured_call_never_forces_the_tool_on_models_that_reject_it(model: str) -> None:
+async def test_a_closed_schema_uses_the_json_output_format_where_the_tool_cannot_be_forced(
+    model: str,
+) -> None:
     captured: list[dict[str, Any]] = []
-    provider = _provider(model, captured, [([_THINKING, _TOOL], "tool_use")])
+    provider = _provider(model, captured, [([_THINKING, _JSON], "end_turn")])
     result = await provider.generate_structured("q", _Answer, system="sys")
     assert result.parsed.value == "x"
+    body = captured[0]
+    assert "tools" not in body and "tool_choice" not in body
+    fmt = body["output_config"]["format"]
+    assert fmt["type"] == "json_schema"
+    assert fmt["schema"]["additionalProperties"] is False
+    assert body["system"][0]["text"] == "sys"
+
+
+@pytest.mark.parametrize("model", NO_FORCED)
+async def test_an_open_schema_keeps_auto_tool_use_with_the_instruction(model: str) -> None:
+    captured: list[dict[str, Any]] = []
+    tool = {**_TOOL, "input": {"value": "x", "scores": {"clarity": 7.0}}}
+    provider = _provider(model, captured, [([_THINKING, tool], "tool_use")])
+    result = await provider.generate_structured("q", _Scores, system="sys")
+    assert result.parsed.scores == {"clarity": 7.0}
     assert captured[0]["tool_choice"] == {"type": "auto"}
+    assert "output_config" not in captured[0]
     system_text = captured[0]["system"][0]["text"]
     assert system_text.startswith("sys") and STRUCTURED_TOOL_NAME in system_text
 
@@ -90,6 +135,7 @@ async def test_structured_call_still_forces_the_tool_where_accepted(model: str) 
     await provider.generate_structured("q", _Answer, system="sys")
     assert captured[0]["tool_choice"] == {"type": "tool", "name": STRUCTURED_TOOL_NAME}
     assert captured[0]["system"][0]["text"] == "sys"
+    assert "output_config" not in captured[0]
 
 
 def test_an_unknown_model_is_never_sent_forced_tool_use() -> None:
@@ -97,29 +143,101 @@ def test_an_unknown_model_is_never_sent_forced_tool_use() -> None:
     assert not mc.forced_tool_choice_supported("claude-sonnet-5-5[1m]")
 
 
+def test_schema_is_closed_only_when_no_object_admits_free_form_keys() -> None:
+    assert schema_is_closed(_Answer.model_json_schema())
+    assert schema_is_closed(_Queries.model_json_schema())
+    assert not schema_is_closed(_Scores.model_json_schema())
+
+    class _Nested(BaseModel):
+        items: list[_Scores]
+
+    assert not schema_is_closed(_Nested.model_json_schema())
+
+    class _Any(BaseModel):
+        extra: dict = {}
+
+    assert not schema_is_closed(_Any.model_json_schema())
+
+
+class _Ping(BaseModel):
+    pong: _Pong | None = None
+
+
+class _Pong(BaseModel):
+    ping: _Ping | None = None
+
+
+def test_schema_is_recursive_finds_self_and_mutual_references_only() -> None:
+    assert schema_is_recursive(_Section.model_json_schema())
+    assert schema_is_recursive(_Outline.model_json_schema())
+    assert schema_is_recursive(_Ping.model_json_schema())
+
+    class _Twice(BaseModel):
+        first: _Queries
+        second: list[_Queries]
+
+    assert not schema_is_recursive(_Twice.model_json_schema())
+    assert not schema_is_recursive(_Answer.model_json_schema())
+
+
+@pytest.mark.parametrize("model", NO_FORCED)
+async def test_a_recursive_schema_keeps_auto_tool_use(model: str) -> None:
+    """Live 2026-10-22: the JSON output format refused ReviewOutline with a 400."""
+    assert schema_is_closed(_Outline.model_json_schema())
+    captured: list[dict[str, Any]] = []
+    tool = {**_TOOL, "input": {"value": "x", "sections": [{"value": "a", "subsections": []}]}}
+    provider = _provider(model, captured, [([_THINKING, tool], "tool_use")])
+    result = await provider.generate_structured("q", _Outline, system="sys")
+    assert result.parsed.sections[0].value == "a"
+    assert captured[0]["tool_choice"] == {"type": "auto"}
+    assert "output_config" not in captured[0]
+
+
 async def test_a_prose_answer_is_resent_once_then_refused() -> None:
     captured: list[dict[str, Any]] = []
     prose = ([_THINKING, {"type": "text", "text": "Here is the answer..."}], "end_turn")
     provider = _provider("claude-sonnet-5-5", captured, [prose, ([_TOOL], "tool_use")])
-    result = await provider.generate_structured("q", _Answer)
+    result = await provider.generate_structured("q", _Scores)
     assert result.parsed.value == "x"
     assert len(captured) == 2
 
     captured.clear()
     provider = _provider("claude-sonnet-5-5", captured, [prose])
     with pytest.raises(ValueError, match="No tool use block"):
-        await provider.generate_structured("q", _Answer)
+        await provider.generate_structured("q", _Scores)
     assert len(captured) == STRUCTURED_AUTO_ATTEMPTS
 
 
+@pytest.mark.parametrize("model_cls", [_Answer, _Scores], ids=["json_format", "tool"])
 @pytest.mark.parametrize("stop", ["max_tokens", "refusal"])
-async def test_a_stopped_structured_turn_is_typed_and_not_resent(stop: str) -> None:
+async def test_a_stopped_structured_turn_is_typed_and_not_resent(
+    stop: str, model_cls: type[BaseModel]
+) -> None:
     captured: list[dict[str, Any]] = []
     provider = _provider("claude-sonnet-5-5", captured, [([_THINKING], stop)])
     with pytest.raises(IncompleteLLMOutputError) as exc:
-        await provider.generate_structured("q", _Answer)
+        await provider.generate_structured("q", model_cls)
     assert exc.value.stop_reason == stop
     assert len(captured) == 1
+
+
+async def test_a_list_sent_as_json_text_is_decoded_and_validated_again() -> None:
+    """Live 2026-10-22: Sonnet 5.5 put a list of PubMed queries in a tool input as JSON text."""
+    tool = {**_TOOL, "input": {"pubmed_queries": '["(IPF[tiab]) AND AT2", "bronchiolization"]'}}
+    provider = _provider("claude-opus-5", [], [([tool], "tool_use")])
+    result = await provider.generate_structured("q", _Queries)
+    assert result.parsed.pubmed_queries == ["(IPF[tiab]) AND AT2", "bronchiolization"]
+
+    tool = {**_TOOL, "input": {"value": "x", "scores": '{"clarity": 7}'}}
+    provider = _provider("claude-opus-5", [], [([tool], "tool_use")])
+    result = await provider.generate_structured("q", _Scores)
+    assert result.parsed.scores == {"clarity": 7.0}
+
+    for bad in ('{"clarity": "high"}', "not json", '"a string"'):
+        tool = {**_TOOL, "input": {"value": "x", "scores": bad}}
+        provider = _provider("claude-opus-5", [], [([tool], "tool_use")])
+        with pytest.raises(ValidationError):
+            await provider.generate_structured("q", _Scores)
 
 
 async def test_text_is_read_from_text_blocks_not_the_leading_thinking_block() -> None:
@@ -140,7 +258,11 @@ async def test_a_text_turn_with_no_text_is_typed(stop: str) -> None:
 Call = Callable[[ClaudeLLMProvider], Any]
 CALLS: list[tuple[str, Call, list[dict[str, Any]]]] = [
     ("generate", lambda p: p.generate("q", max_tokens=2048), [{"type": "text", "text": "a"}]),
-    ("structured", lambda p: p.generate_structured("q", _Answer, max_tokens=2048), [_TOOL]),
+    (
+        "structured",
+        lambda p: p.generate_structured("q", _Answer, max_tokens=2048),
+        [_JSON, _TOOL],  # the JSON-format path reads the text, the tool path the tool call
+    ),
 ]
 
 

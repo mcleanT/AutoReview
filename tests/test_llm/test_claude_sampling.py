@@ -25,13 +25,15 @@ class _Answer(BaseModel):
 def _message_body(model: str, structured: bool) -> dict[str, Any]:
     content: list[dict[str, Any]]
     if structured:
+        # A JSON text block for the JSON-output-format path, a tool call for the tool path.
         content = [
+            {"type": "text", "text": '{"value": "x"}'},
             {
                 "type": "tool_use",
                 "id": "toolu_1",
                 "name": "structured_output",
                 "input": {"value": "x"},
-            }
+            },
         ]
     else:
         content = [{"type": "text", "text": "hello"}]
