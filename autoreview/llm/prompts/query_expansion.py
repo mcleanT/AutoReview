@@ -25,21 +25,28 @@ def date_range_instruction(date_range: str | None) -> str:
 
 # PubMed date clauses as a model writes them: "2015"[Date - Publication] : "2025"[Date - Publication]
 # or 2015:2025[dp], bracketed or not, with the AND that joined them.
-_PUBMED_DATE = (
-    r'"?\d{4}(?:/\d{1,2}(?:/\d{1,2})?)?"?(?:\s*\[(?:Date - Publication|dp|pdat)\])?'
-    r'\s*:\s*"?(?:\d{4}(?:/\d{1,2}(?:/\d{1,2})?)?)"?'
-    r"\s*\[(?:Date - Publication|dp|pdat)\]"
+_DATE_FIELD = r"(?:Date\s*-\s*[A-Za-z]+|Publication Date|Entry Date|dp|pdat|edat|crdt|mhda)"
+_DATE_VALUE = r'(?:"[^"\[\]]*"|\d{4}(?:/\d{1,2}(?:/\d{1,2})?)?)'
+_DATE_TERM = (
+    rf"{_DATE_VALUE}(?:\s*\[{_DATE_FIELD}\])?\s*:\s*{_DATE_VALUE}\s*\[{_DATE_FIELD}\]"
+    rf"|{_DATE_VALUE}\s*\[{_DATE_FIELD}\]"
+    r"|y_\d+\s*\[Filter\]"
 )
+_DATE_ANY = rf"(?:\(\s*(?:{_DATE_TERM})(?:\s+OR\s+(?:{_DATE_TERM}))*\s*\)|{_DATE_TERM})"
 _PUBMED_DATE_CLAUSE = re.compile(
-    rf"\s*\bAND\s+\(\s*{_PUBMED_DATE}\s*\)|\s*\bAND\s+{_PUBMED_DATE}"
-    rf"|\(\s*{_PUBMED_DATE}\s*\)\s*AND\s+|{_PUBMED_DATE}\s*AND\s+",
+    rf"\s*\bAND\s+{_DATE_ANY}|{_DATE_ANY}\s*\bAND\s+",
+    re.IGNORECASE,
+)
+#: A year limit written as plain words at the end of a query.
+_TRAILING_YEARS = re.compile(
+    r"\s+(?:since\s+(?:19|20)\d{2}|(?:19|20)\d{2}\s*[-\u2013]\s*(?:19|20)\d{2})\s*$",
     re.IGNORECASE,
 )
 
 
 def strip_date_limits(query: str) -> str:
     """Remove a PubMed date clause from a query, for use when no date range is set."""
-    return _PUBMED_DATE_CLAUSE.sub("", query).strip()
+    return _TRAILING_YEARS.sub("", _PUBMED_DATE_CLAUSE.sub("", query)).strip()
 
 
 def europe_pmc_title_abstract(query: str) -> str:

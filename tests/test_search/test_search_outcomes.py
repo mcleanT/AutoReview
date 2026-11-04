@@ -371,3 +371,34 @@ class TestRetriesDedupeAgainstCorpus:
         ]
         kept = drop_known_papers(new, corpus)
         assert [p.title for p in kept] == ["Genuinely new", "New without DOI"]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "IPF AND 2015[dp]",
+        "IPF AND (2015:2025[Publication Date])",
+        'IPF AND "last 5 years"[dp]',
+        "IPF AND y_5[Filter]",
+        "IPF AND (2015[dp] OR 2016[dp])",
+        "IPF AND 2015:2025[Date - Entry]",
+        "IPF AND 2015/01/01:2025/12/31[EDAT]",
+        "IPF since 2015",
+        "IPF 2015-2025",
+        "(2015:2025[dp]) AND IPF",
+    ],
+)
+def test_every_date_limit_a_model_writes_is_removed_when_no_range_is_set(query):
+    assert strip_date_limits(query) == "IPF"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        '"pulmonary fibrosis"[MeSH] AND AT2[Title/Abstract]',
+        "COVID-19 lung AND fibrosis",
+        "2019 novel coronavirus",
+    ],
+)
+def test_a_query_with_no_date_limit_is_left_alone(query):
+    assert strip_date_limits(query) == query
