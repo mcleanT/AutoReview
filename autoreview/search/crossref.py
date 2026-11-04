@@ -9,7 +9,7 @@ import httpx
 import structlog
 
 from autoreview.models.paper import CandidatePaper
-from autoreview.search.outcomes import RecordsOutcomes
+from autoreview.search.outcomes import RecordsOutcomes, body_failure, stated_total
 from autoreview.search.rate_limiter import RateLimiter
 
 logger = structlog.get_logger()
@@ -165,10 +165,18 @@ class CrossRefSearch(RecordsOutcomes):
                     self.record_failure(query, f"unreadable body: {e}")
                     continue
 
-                message = (data.get("message") or {}) if isinstance(data, dict) else {}
-                items = message.get("items") or []
+                message = data.get("message") if isinstance(data, dict) else None
+                if not isinstance(message, dict):
+                    self.record_failure(query, "response body has no message object")
+                    continue
+                total = stated_total(message.get("total-results"))
+                items = message.get("items")
+                failure = body_failure(items, total)
+                if failure is not None:
+                    self.record_failure(query, failure)
+                    continue
                 query_papers: list[CandidatePaper] = []
-                for item in items:
+                for item in items or []:
                     doi_key = (item.get("DOI") or "").lower().strip()
                     if doi_key and doi_key in seen_dois:
                         continue
@@ -179,10 +187,7 @@ class CrossRefSearch(RecordsOutcomes):
                         query_papers.append(paper)
 
                 logger.info("crossref.search", query=query[:80], results=len(query_papers))
-                total = message.get("total-results")
-                self.record_answer(
-                    query, len(query_papers), total=total if isinstance(total, int) else None
-                )
+                self.record_answer(query, len(query_papers), total=total)
                 papers.extend(query_papers)
 
         logger.info("crossref.search.complete", total_papers=len(papers))

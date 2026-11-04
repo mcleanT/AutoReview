@@ -7,7 +7,7 @@ import httpx
 import structlog
 
 from autoreview.models.paper import CandidatePaper
-from autoreview.search.outcomes import RecordsOutcomes
+from autoreview.search.outcomes import RecordsOutcomes, body_failure, stated_total
 from autoreview.search.rate_limiter import RateLimiter
 
 logger = structlog.get_logger()
@@ -165,11 +165,13 @@ class EuropePMCSearch(RecordsOutcomes):
                     if not isinstance(data, dict):
                         failure = "response body is not an object"
                         break
-                    if isinstance(data.get("hitCount"), int):
-                        total = data["hitCount"]
-                    result_list = data.get("resultList", {})
-                    results = result_list.get("result", []) if result_list else []
-                    if not results:
+                    page_total = stated_total(data.get("hitCount"))
+                    if page_total is not None:
+                        total = page_total
+                    result_list = data.get("resultList")
+                    results = result_list.get("result") if isinstance(result_list, dict) else None
+                    failure = body_failure(results, page_total, first_page=cursor_mark == "*")
+                    if failure is not None or not results:
                         break
 
                     for r in results:
@@ -195,8 +197,7 @@ class EuropePMCSearch(RecordsOutcomes):
                     cursor_mark = next_cursor
 
                     # Check if we've consumed all available results
-                    hit_count = data.get("hitCount", 0)
-                    if len(query_papers) >= hit_count:
+                    if len(query_papers) >= (page_total or 0):
                         break
 
                 logger.info("europe_pmc.search", query=query[:80], results=len(query_papers))

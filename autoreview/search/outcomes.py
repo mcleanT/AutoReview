@@ -82,6 +82,25 @@ def answered_outcome(hits: int) -> SearchOutcome:
     return SearchOutcome.HITS if hits else SearchOutcome.EMPTY
 
 
+def stated_total(value: Any) -> int | None:
+    """What a body says the source holds. ``None`` when it does not say."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def body_failure(rows: Any, total: int | None, *, first_page: bool = True) -> str | None:
+    """Why a 200 body is not an answer, or ``None`` when it is. A body with no result list answers
+    only by stating zero. A first page with an empty list and a positive total contradicts itself;
+    on a later page it is just the end of the results."""
+    if isinstance(rows, list):
+        if rows or not total or not first_page:
+            return None
+        return f"source states {total} results and returned an empty list"
+    if total == 0:
+        return None
+    stated = f"source states {total} results" if total is not None else "source states no total"
+    return f"no result list in the response body; {stated}"
+
+
 class RecordsOutcomes:
     """Mixin for a search source: note each query's outcome for the aggregator to collect."""
 

@@ -8,7 +8,7 @@ import httpx
 import structlog
 
 from autoreview.models.paper import CandidatePaper
-from autoreview.search.outcomes import RecordsOutcomes
+from autoreview.search.outcomes import RecordsOutcomes, body_failure, stated_total
 from autoreview.search.rate_limiter import RateLimiter
 
 logger = structlog.get_logger()
@@ -129,10 +129,12 @@ class SemanticScholarSearch(RecordsOutcomes):
                     if not isinstance(data, dict):
                         failure = "response body is not an object"
                         break
-                    if isinstance(data.get("total"), int):
-                        total = data["total"]
-                    results = data.get("data") or []
-                    if not results:
+                    page_total = stated_total(data.get("total"))
+                    if page_total is not None:
+                        total = page_total
+                    results = data.get("data")
+                    failure = body_failure(results, page_total, first_page=offset == 0)
+                    if failure is not None or not results:
                         break
 
                     for r in results:
@@ -145,7 +147,7 @@ class SemanticScholarSearch(RecordsOutcomes):
                             query_papers.append(paper)
 
                     offset += limit
-                    if offset >= data.get("total", 0):
+                    if offset >= (page_total or 0):
                         break
 
                 logger.info("s2.search", query=query[:80], results=len(query_papers))

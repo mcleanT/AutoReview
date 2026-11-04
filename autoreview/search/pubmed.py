@@ -10,7 +10,7 @@ from typing import Any
 import structlog
 
 from autoreview.models.paper import CandidatePaper
-from autoreview.search.outcomes import RecordsOutcomes
+from autoreview.search.outcomes import RecordsOutcomes, body_failure
 from autoreview.search.rate_limiter import RateLimiter
 
 logger = structlog.get_logger()
@@ -53,9 +53,15 @@ class PubMedSearch(RecordsOutcomes):
                 )
                 results = entrez.read(handle)
                 handle.close()
+                total: int | None = None
                 with contextlib.suppress(TypeError, ValueError):
-                    self.__dict__.setdefault("_totals", {})[query] = int(results.get("Count"))
-                return list(results.get("IdList", []))
+                    total = int(results.get("Count"))
+                    self.__dict__.setdefault("_totals", {})[query] = total
+                pmids = results.get("IdList")
+                failure = body_failure(pmids, total)
+                if failure is not None:
+                    raise ValueError(failure)
+                return list(pmids or [])
             except Exception as e:
                 if attempt < _MAX_RETRIES - 1:
                     logger.warning(
