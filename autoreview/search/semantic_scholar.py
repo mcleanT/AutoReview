@@ -8,15 +8,19 @@ import httpx
 import structlog
 
 from autoreview.models.paper import CandidatePaper
+from autoreview.search.outcomes import RecordsOutcomes
 from autoreview.search.rate_limiter import RateLimiter
 
 logger = structlog.get_logger()
+
+#: A query that keeps answering 429 ends here as FAILED rather than waiting forever.
+_MAX_RATE_LIMITED = 5
 
 S2_API_BASE = "https://api.semanticscholar.org/graph/v1"
 S2_FIELDS = "paperId,title,abstract,year,authors,journal,externalIds,citationCount,openAccessPdf"
 
 
-class SemanticScholarSearch:
+class SemanticScholarSearch(RecordsOutcomes):
     """Semantic Scholar search via REST API (httpx)."""
 
     def __init__(self, api_key: str | None = None) -> None:
@@ -79,6 +83,9 @@ class SemanticScholarSearch:
             for query in queries:
                 offset = 0
                 query_papers: list[CandidatePaper] = []
+                rate_limited = 0
+                failure: BaseException | str | None = None
+                total: int | None = None
 
                 while len(query_papers) < per_query_max:
                     await self._limiter.acquire()
@@ -96,6 +103,10 @@ class SemanticScholarSearch:
                         )
                         if resp.status_code == 429:
                             logger.warning("s2.rate_limited", query=query[:80])
+                            rate_limited += 1
+                            if rate_limited >= _MAX_RATE_LIMITED:
+                                failure = f"HTTP 429 on {rate_limited} attempts"
+                                break
                             await asyncio.sleep(5)
                             continue
                         resp.raise_for_status()
@@ -104,12 +115,23 @@ class SemanticScholarSearch:
                         logger.warning(
                             "s2.search_error", status=e.response.status_code, query=query[:80]
                         )
+                        failure = f"HTTP {e.response.status_code}"
                         break
                     except httpx.RequestError as e:
                         logger.warning("s2.request_error", error=str(e), query=query[:80])
+                        failure = e
+                        break
+                    except ValueError as e:
+                        logger.warning("s2.bad_body", error=str(e), query=query[:80])
+                        failure = f"unreadable body: {e}"
                         break
 
-                    results = data.get("data", [])
+                    if not isinstance(data, dict):
+                        failure = "response body is not an object"
+                        break
+                    if isinstance(data.get("total"), int):
+                        total = data["total"]
+                    results = data.get("data") or []
                     if not results:
                         break
 
@@ -127,6 +149,10 @@ class SemanticScholarSearch:
                         break
 
                 logger.info("s2.search", query=query[:80], results=len(query_papers))
+                if failure is not None:
+                    self.record_stopped(query, len(query_papers), failure, total=total)
+                else:
+                    self.record_answer(query, len(query_papers), total=total)
                 papers.extend(query_papers)
 
         logger.info("s2.search.complete", total_papers=len(papers))

@@ -10,6 +10,7 @@ from typing import Any
 import structlog
 
 from autoreview.models.paper import CandidatePaper
+from autoreview.search.outcomes import RecordsOutcomes
 from autoreview.search.rate_limiter import RateLimiter
 
 logger = structlog.get_logger()
@@ -18,7 +19,7 @@ _MAX_RETRIES = 3
 _RETRY_BACKOFF = [2.0, 5.0, 10.0]
 
 
-class PubMedSearch:
+class PubMedSearch(RecordsOutcomes):
     """PubMed search via NCBI Entrez API (biopython)."""
 
     def __init__(
@@ -52,6 +53,8 @@ class PubMedSearch:
                 )
                 results = entrez.read(handle)
                 handle.close()
+                with contextlib.suppress(TypeError, ValueError):
+                    self.__dict__.setdefault("_totals", {})[query] = int(results.get("Count"))
                 return list(results.get("IdList", []))
             except Exception as e:
                 if attempt < _MAX_RETRIES - 1:
@@ -64,7 +67,8 @@ class PubMedSearch:
                     time.sleep(_RETRY_BACKOFF[attempt])
                 else:
                     logger.error("pubmed.search_failed", query=query[:80], error=str(e))
-                    return []
+                    # Raised, not []: an exhausted retry is not a search that found nothing.
+                    raise
         return []
 
     def _sync_fetch_with_retry(self, pmids: list[str]) -> list[dict[str, Any]]:
@@ -101,6 +105,7 @@ class PubMedSearch:
                             batch_start=i,
                             error=str(e),
                         )
+                        self.record_failure(f"efetch batch starting at {i}", e)
         return all_articles
 
     def _parse_article(self, article: dict[str, Any]) -> CandidatePaper | None:
@@ -175,10 +180,15 @@ class PubMedSearch:
 
         for query in queries:
             await self._limiter.acquire()
-            pmids = await loop.run_in_executor(
-                None,
-                partial(self._sync_search_with_retry, query, per_query_max),
-            )
+            try:
+                pmids = await loop.run_in_executor(
+                    None,
+                    partial(self._sync_search_with_retry, query, per_query_max),
+                )
+            except Exception as e:
+                self.record_failure(query, e)
+                continue
+            self.record_answer(query, len(pmids), total=self.__dict__.get("_totals", {}).get(query))
             all_pmids.extend(pmids)
             logger.info("pubmed.search", query=query[:80], results=len(pmids))
 

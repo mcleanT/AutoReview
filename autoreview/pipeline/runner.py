@@ -294,12 +294,13 @@ async def run_pipeline(
     except Exception as e:
         logger.error("pipeline.failed", error=str(e))
         raise
-
-    # Write token usage summary
-    token_summary = nodes._global_tokens.token_summary()
-    token_summary["model"] = config.llm.model
-    token_usage_path = Path(kb.output_dir) / "token_usage.json"
-    token_usage_path.write_text(json.dumps(token_summary, indent=2))
-    logger.info("pipeline.token_usage_saved", path=str(token_usage_path))
+    finally:
+        # A failed run spent money too, so its usage is written as well.
+        token_summary = nodes._global_tokens.token_summary()
+        token_summary["model"] = config.llm.model
+        token_usage_path = Path(kb.output_dir) / "token_usage.json"
+        token_usage_path.parent.mkdir(parents=True, exist_ok=True)
+        token_usage_path.write_text(json.dumps(token_summary, indent=2))
+        logger.info("pipeline.token_usage_saved", path=str(token_usage_path))
 
     return kb

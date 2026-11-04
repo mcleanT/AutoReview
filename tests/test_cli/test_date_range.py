@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from typer.testing import CliRunner
 
@@ -53,3 +53,36 @@ class TestDateRangeCLI:
         runner.invoke(app, ["resume", "snapshot.json", "--date-range", "2015-2019"])
 
         assert mock_config.search.date_range == "2015-2019"
+
+
+class TestEmptyDateRange:
+    """The pipeline passes ``--date-range ""``: no cap, whatever the domain default says."""
+
+    @patch("autoreview.pipeline.runner.run_pipeline", new_callable=AsyncMock)
+    @patch("autoreview.llm.factory.create_llm_provider")
+    @patch("autoreview.pipeline.preflight.check_api_keys")
+    def test_empty_flag_clears_the_yaml_default(self, mock_preflight, mock_llm, mock_run, tmp_path):
+        from autoreview.config import load_config
+
+        assert load_config(domain="biomedical").search.date_range == "2015-2025"
+        seen = {}
+
+        async def capture(*, llm, config, kb, stop_after=None):
+            seen["date_range"] = config.search.date_range
+            return kb
+
+        mock_run.side_effect = capture
+        runner.invoke(
+            app,
+            [
+                "run",
+                "t",
+                "--date-range",
+                "",
+                "--output-dir",
+                str(tmp_path),
+                "--domain",
+                "biomedical",
+            ],
+        )
+        assert seen.get("date_range") == ""
