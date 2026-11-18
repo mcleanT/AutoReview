@@ -753,7 +753,14 @@ class PipelineNodes:
         kb.add_audit_entry(
             "clustering",
             "complete",
-            f"Themes: {len(evidence_map.themes)}, Gaps: {len(gaps)}, Coverage: {coverage:.2f}",
+            f"Themes: {len(evidence_map.themes)}, Gaps: {len(gaps)}, Coverage: {coverage:.2f}"
+            + (
+                f", {len(evidence_map.unthemed_paper_ids)} unthemed of "
+                f"{evidence_map.clustering_coverage.get('papers', len(kb.extractions))} papers "
+                f"(ids in evidence_map.unthemed_paper_ids)"
+                if evidence_map.unthemed_paper_ids
+                else ""
+            ),
             tracker.usage,
         )
 

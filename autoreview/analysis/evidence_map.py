@@ -106,6 +106,17 @@ class EvidenceMap(TimestampedModel):
     contradictions: list[Contradiction] = Field(default_factory=list)
     gaps: list[IdentifiedGap] = Field(default_factory=list)
     paper_theme_mapping: dict[str, list[str]] = Field(default_factory=dict)
+    unthemed_paper_ids: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Papers no clustering round assigned to a theme. Recorded, never given a "
+            "fallback theme; they are absent from paper_theme_mapping."
+        ),
+    )
+    clustering_coverage: dict[str, Any] = Field(
+        default_factory=dict,
+        description="papers, themed, unthemed, rounds, stop_reason of the clustering step.",
+    )
     coverage_score: float = 0.0
     evidence_chains: list[Any] = Field(default_factory=list)
     temporal_progressions: list[Any] = Field(default_factory=list)
