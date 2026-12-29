@@ -242,7 +242,15 @@ class ThematicClusterer:
         )
 
     @staticmethod
-    def _log_answer(event, result, themes, covered, extractions, response, **extra) -> None:
+    def _log_answer(
+        event: str,
+        result: Any,
+        themes: Any,
+        covered: Any,
+        extractions: Any,
+        response: Any,
+        **extra: Any,
+    ) -> None:
         named = [
             pid
             for tc in result.themes

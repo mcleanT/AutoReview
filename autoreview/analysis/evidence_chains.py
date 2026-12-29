@@ -166,7 +166,8 @@ class EvidenceChainBuilder:
             except Exception as e:
                 logger.warning("evidence_chains.build_failed", theme=theme.name, error=str(e))
                 return []
-            return response.parsed.chains
+            chains: list[dict[str, Any]] = response.parsed.chains
+            return chains
 
         # Concurrent per theme; chain ids are numbered afterwards in theme order.
         per_theme = await asyncio.gather(*(one(theme) for theme in themes))

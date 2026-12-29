@@ -401,7 +401,7 @@ class ClaudeLLMProvider:
             # asked again up to the attempt limit, as on the tool path it replaces. The JSON
             # format guarantees the rest of the shape, so a closed schema is asked once.
             attempts = STRUCTURED_AUTO_ATTEMPTS if texted else 1
-            turns = []
+            turns: list[Any] = []
             for attempt in range(1, attempts + 1):
                 turns += await self._send(kwargs)
                 response = turns[-1]
@@ -443,7 +443,7 @@ class ClaudeLLMProvider:
         # schema (one list field arriving as a pseudo tool call in text); both are asked
         # again, up to the attempt limit.
         attempts = 1 if forced else STRUCTURED_AUTO_ATTEMPTS
-        turns: list[Any] = []
+        turns = []
         for attempt in range(1, attempts + 1):
             turns += await self._send(kwargs)
             response = turns[-1]

@@ -143,7 +143,8 @@ class RecordsOutcomes:
         return rows
 
     def _rows(self) -> list[QueryOutcome]:
-        return self.__dict__.setdefault("_query_outcomes", [])
+        rows: list[QueryOutcome] = self.__dict__.setdefault("_query_outcomes", [])
+        return rows
 
     def _source_label(self) -> str:
         return str(getattr(self, "source_name", type(self).__name__))
