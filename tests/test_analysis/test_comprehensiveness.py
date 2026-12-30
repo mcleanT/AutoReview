@@ -421,7 +421,7 @@ class TestBenchmarkValidator:
         assert result.status == "warning"
         assert result.metrics["recall"] == pytest.approx(0.25)
 
-    async def test_no_review_found_passes(self):
+    async def test_no_review_found_cannot_evaluate(self):
         class NoReviewClient:
             async def find_review(self, topic: str) -> dict | None:
                 return None
@@ -431,14 +431,16 @@ class TestBenchmarkValidator:
 
         validator = BenchmarkValidator(s2_client=NoReviewClient())
         result = await validator.check("obscure topic", set())
-        assert result.status == "passed"
+        assert result.status == "cannot_evaluate"
+        assert result.score is None
         assert "no benchmark review" in result.details.lower()
 
-    async def test_no_reference_dois_passes(self):
+    async def test_no_reference_dois_cannot_evaluate(self):
         s2 = MockS2Client(reference_dois=[])
         validator = BenchmarkValidator(s2_client=s2)
         result = await validator.check("topic", {"10.1000/a"})
-        assert result.status == "passed"
+        assert result.status == "cannot_evaluate"
+        assert result.score is None
 
 
 class TestChecksPopulateRemediation:

@@ -118,7 +118,30 @@ def build_clustering_prompt(
 {findings_text}
 
 Group these findings into coherent themes and sub-themes. Each theme should represent \
-a major aspect of the review topic. Assign paper IDs to each theme/sub-theme.
+a major aspect of the review topic. Every paper listed below must appear in exactly one \
+theme or sub-theme: list ALL of its paper IDs, not representative examples.
+"""
+
+
+def build_clustering_remainder_prompt(
+    scope_document: str,
+    existing_themes: list[tuple[str, str]],
+    findings_text: str,
+) -> str:
+    themes = "\n".join(f"- {name}: {description}" for name, description in existing_themes)
+    return f"""\
+## Review Scope
+{scope_document}
+
+## Existing Themes
+{themes}
+
+## Papers Not Yet Assigned
+{findings_text}
+
+Assign EVERY paper below to one of the existing themes, using its exact name, or to a new \
+theme that you name and describe when none fits. Every listed paper ID must appear exactly \
+once. Return only the themes that receive these papers.
 """
 
 

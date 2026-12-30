@@ -12,6 +12,7 @@ import httpx
 import structlog
 
 from autoreview.models.paper import CandidatePaper
+from autoreview.search.outcomes import QueryOutcome, SearchOutcome, failure_outcome
 from autoreview.search.rate_limiter import RateLimiter
 
 logger = structlog.get_logger()
@@ -98,8 +99,12 @@ async def _fetch_related(
     limit: int,
     client: httpx.AsyncClient,
     limiter: RateLimiter,
+    outcomes: list[QueryOutcome] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch references or citations for a paper from the S2 API.
+
+    Never raises for one seed's bad answer: a failed request, an unreadable body or
+    ``{"data": null}`` is recorded as that seed's failed outcome and the other seeds carry on.
 
     Args:
         paper_id: Semantic Scholar paper ID (or DOI/ArXiv ID).
@@ -107,17 +112,33 @@ async def _fetch_related(
         limit: Maximum number of related papers to retrieve.
         client: Shared httpx.AsyncClient.
         limiter: RateLimiter instance to respect API rate limits.
+        outcomes: Receives this seed's outcome row.
 
     Returns:
         List of raw paper dicts extracted from the S2 API response.
     """
     url = f"{S2_API_BASE}/paper/{paper_id}/{endpoint}"
     params: dict[str, str | int] = {"fields": S2_PAPER_FIELDS, "limit": min(limit, 500)}
+    label = f"{endpoint}:{paper_id}"
+
+    def note(outcome: SearchOutcome, hits: int | None = None, detail: str | None = None) -> None:
+        if outcomes is not None:
+            outcomes.append(
+                QueryOutcome(
+                    stage="snowball",
+                    source="semantic_scholar",
+                    query=label,
+                    outcome=outcome,
+                    hits=hits,
+                    detail=detail,
+                )
+            )
 
     await limiter.acquire()
     try:
         resp = await client.get(url, params=params)
         resp.raise_for_status()
+        data = resp.json()
     except httpx.HTTPStatusError as e:
         logger.warning(
             "snowball.http_error",
@@ -125,21 +146,35 @@ async def _fetch_related(
             endpoint=endpoint,
             status=e.response.status_code,
         )
+        note(SearchOutcome.FAILED, detail=f"HTTP {e.response.status_code}")
         return []
     except httpx.RequestError as e:
         logger.warning("snowball.request_error", paper_id=paper_id, endpoint=endpoint, error=str(e))
+        note(failure_outcome(e), detail=str(e)[:300] or type(e).__name__)
+        return []
+    except ValueError as e:
+        logger.warning("snowball.bad_body", paper_id=paper_id, endpoint=endpoint, error=str(e))
+        note(SearchOutcome.FAILED, detail=f"unreadable body: {e}"[:300])
         return []
 
-    data = resp.json()
-    items = data.get("data", [])
+    items = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        # {"data": null} is the shape that killed every seed in one run. No list is no answer,
+        # not "this paper has no references".
+        logger.warning("snowball.no_data_list", paper_id=paper_id, endpoint=endpoint)
+        note(SearchOutcome.FAILED, detail="response has no data list")
+        return []
 
     # References wrap the paper under "citedPaper"; citations under "citingPaper"
     nested_key = "citedPaper" if endpoint == "references" else "citingPaper"
     papers: list[dict[str, Any]] = []
     for item in items:
+        if not isinstance(item, dict):
+            continue
         paper = item.get(nested_key) or item
         if paper:
             papers.append(paper)
+    note(SearchOutcome.HITS if papers else SearchOutcome.EMPTY, hits=len(papers))
     return papers
 
 
@@ -148,6 +183,7 @@ async def snowball_papers(
     config: SnowballConfig | None = None,
     existing_dois: set[str] | None = None,
     existing_titles: set[str] | None = None,
+    outcomes: list[QueryOutcome] | None = None,
 ) -> list[CandidatePaper]:
     """Discover new papers via backward and forward citation snowballing.
 
@@ -161,6 +197,7 @@ async def snowball_papers(
         config: Snowball configuration; defaults to SnowballConfig().
         existing_dois: Set of already-known normalized DOIs to skip.
         existing_titles: Set of already-known normalized titles to skip.
+        outcomes: Receives one outcome row per seed and direction.
 
     Returns:
         List of new CandidatePaper objects not seen before.
@@ -205,41 +242,57 @@ async def snowball_papers(
 
             log = logger.bind(seed_title=seed.title[:80], paper_id=paper_id)
 
-            if config.enable_backward:
-                raw_refs = await _fetch_related(
-                    paper_id,
-                    "references",
-                    config.max_refs_per_paper,
-                    client,
-                    limiter,
-                )
-                log.debug("snowball.backward_fetched", count=len(raw_refs))
-                for raw in raw_refs:
-                    candidate = _s2_paper_to_candidate(raw, "snowball_backward")
-                    if candidate is None:
-                        continue
-                    if _is_duplicate(candidate, seen_dois, seen_titles):
-                        continue
-                    _register(candidate, seen_dois, seen_titles)
-                    new_papers.append(candidate)
+            try:
+                if config.enable_backward:
+                    raw_refs = await _fetch_related(
+                        paper_id,
+                        "references",
+                        config.max_refs_per_paper,
+                        client,
+                        limiter,
+                        outcomes,
+                    )
+                    log.debug("snowball.backward_fetched", count=len(raw_refs))
+                    for raw in raw_refs:
+                        candidate = _s2_paper_to_candidate(raw, "snowball_backward")
+                        if candidate is None:
+                            continue
+                        if _is_duplicate(candidate, seen_dois, seen_titles):
+                            continue
+                        _register(candidate, seen_dois, seen_titles)
+                        new_papers.append(candidate)
 
-            if config.enable_forward:
-                raw_cites = await _fetch_related(
-                    paper_id,
-                    "citations",
-                    config.max_citations_per_paper,
-                    client,
-                    limiter,
-                )
-                log.debug("snowball.forward_fetched", count=len(raw_cites))
-                for raw in raw_cites:
-                    candidate = _s2_paper_to_candidate(raw, "snowball_forward")
-                    if candidate is None:
-                        continue
-                    if _is_duplicate(candidate, seen_dois, seen_titles):
-                        continue
-                    _register(candidate, seen_dois, seen_titles)
-                    new_papers.append(candidate)
+                if config.enable_forward:
+                    raw_cites = await _fetch_related(
+                        paper_id,
+                        "citations",
+                        config.max_citations_per_paper,
+                        client,
+                        limiter,
+                        outcomes,
+                    )
+                    log.debug("snowball.forward_fetched", count=len(raw_cites))
+                    for raw in raw_cites:
+                        candidate = _s2_paper_to_candidate(raw, "snowball_forward")
+                        if candidate is None:
+                            continue
+                        if _is_duplicate(candidate, seen_dois, seen_titles):
+                            continue
+                        _register(candidate, seen_dois, seen_titles)
+                        new_papers.append(candidate)
+            except Exception as e:
+                # One seed's unexpected answer costs that seed, never the others.
+                log.warning("snowball.seed_failed", error=str(e))
+                if outcomes is not None:
+                    outcomes.append(
+                        QueryOutcome(
+                            stage="snowball",
+                            source="semantic_scholar",
+                            query=f"seed:{paper_id}",
+                            outcome=failure_outcome(e),
+                            detail=str(e)[:300] or type(e).__name__,
+                        )
+                    )
 
     logger.info("snowball.complete", new_papers=len(new_papers), seeds=len(seeds))
     return new_papers

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import structlog
@@ -97,6 +98,7 @@ class RemediationDispatcher:
         from autoreview.llm.prompts.query_expansion import (
             TARGETED_EXPANSION_SYSTEM_PROMPT,
             build_targeted_query_expansion_prompt,
+            complete_search_queries,
         )
         from autoreview.models.base import AutoReviewModel
 
@@ -108,6 +110,8 @@ class RemediationDispatcher:
             pubmed_queries: list[str] = Field(default_factory=list)
             semantic_scholar_queries: list[str] = Field(default_factory=list)
             openalex_queries: list[str] = Field(default_factory=list)
+            europe_pmc_queries: list[str] = Field(default_factory=list)
+            crossref_queries: list[str] = Field(default_factory=list)
 
         prompt = build_targeted_query_expansion_prompt(
             uncovered_topics=uncovered_topics,
@@ -124,11 +128,17 @@ class RemediationDispatcher:
 
         # Merge new queries into existing
         added = 0
-        for db, new_queries in [
-            ("pubmed", result.pubmed_queries),
-            ("semantic_scholar", result.semantic_scholar_queries),
-            ("openalex", result.openalex_queries),
-        ]:
+        completed = complete_search_queries(
+            {
+                "pubmed": result.pubmed_queries,
+                "semantic_scholar": result.semantic_scholar_queries,
+                "openalex": result.openalex_queries,
+                "europe_pmc": result.europe_pmc_queries,
+                "crossref": result.crossref_queries,
+            },
+            date_range=self.config.search.date_range,
+        )
+        for db, new_queries in completed.items():
             if db in kb.search_queries and new_queries:
                 existing = set(kb.search_queries[db])
                 for q in new_queries:
@@ -163,7 +173,8 @@ class RemediationDispatcher:
             build_retry_gap_queries_prompt,
         )
         from autoreview.models.base import AutoReviewModel
-        from autoreview.search.aggregator import SearchAggregator
+        from autoreview.search.aggregator import SearchAggregator, drop_known_papers
+        from autoreview.search.outcomes import record_stage
 
         remaining_gaps = params.get("remaining_gaps", [])
         previous_queries = params.get("previous_queries", [])
@@ -197,8 +208,12 @@ class RemediationDispatcher:
             return False
 
         queries_by_source = {db: new_queries for db in gap_dbs}
-        agg = SearchAggregator(sources=sources)
+        started = time.monotonic()
+        agg = SearchAggregator(sources=sources, stage="gap_search_retry")
         new_papers = await agg.search(queries_by_source, max_results_per_source=200)
+        # A retry round searches the same databases on nearby terms, so most of what it finds is
+        # already held; without this the round re-screened and re-extracted all of it.
+        new_papers = drop_known_papers(new_papers, kb.candidate_papers)
 
         # Screen and extract
         from autoreview.extraction.extractor import PaperExtractor, PaperScreener
@@ -222,6 +237,17 @@ class RemediationDispatcher:
         kb.candidate_papers.extend(new_papers)
         kb.screened_papers.extend(new_screened)
         kb.extractions.update(new_extractions)
+        record_stage(
+            kb,
+            "gap_search_retry",
+            agg,
+            requested=gap_dbs,
+            sources=sources,
+            n_candidates_added=len(new_papers),
+            screened=new_screened,
+            n_extractions_added=len(new_extractions),
+            seconds=time.monotonic() - started,
+        )
 
         kb.add_audit_entry(
             "remediation",

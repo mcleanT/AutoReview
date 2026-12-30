@@ -7,6 +7,7 @@ synthesis directives for the writer.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import structlog
@@ -101,8 +102,9 @@ class SynthesisDirectiveBundle(AutoReviewModel):
 class EvidenceChainBuilder:
     """Builds evidence chains and enriched synthesis directives."""
 
-    def __init__(self, llm: Any) -> None:
+    def __init__(self, llm: Any, max_concurrent: int = 5) -> None:
         self.llm = llm
+        self.max_concurrent = max(1, max_concurrent)
 
     async def build_chains(
         self,
@@ -116,10 +118,12 @@ class EvidenceChainBuilder:
             build_evidence_chain_prompt,
         )
 
-        all_chains: list[EvidenceChain] = []
-        chain_counter = 0
+        class ChainResult(AutoReviewModel):
+            chains: list[dict[str, Any]] = Field(default_factory=list)
 
-        for theme in themes:
+        gate = asyncio.Semaphore(self.max_concurrent)
+
+        async def one(theme: Any) -> list[dict[str, Any]]:
             # Collect findings with metadata for this theme
             findings_with_meta: list[dict[str, Any]] = []
             relationships: list[dict[str, Any]] = []
@@ -149,55 +153,51 @@ class EvidenceChainBuilder:
                     )
 
             if len(findings_with_meta) < 2:
-                continue
+                return []
 
             prompt = build_evidence_chain_prompt(theme.name, findings_with_meta, relationships)
-
             try:
-                # Request structured chains from LLM
-                from pydantic import Field as PydField
-
-                from autoreview.models.base import AutoReviewModel
-
-                class ChainResult(AutoReviewModel):
-                    chains: list[dict[str, Any]] = PydField(default_factory=list)
-
-                response = await self.llm.generate_structured(
-                    prompt=prompt,
-                    response_model=ChainResult,
-                    system=EVIDENCE_CHAIN_SYSTEM_PROMPT,
-                )
-                result: ChainResult = response.parsed
-
-                for c in result.chains:
-                    chain_counter += 1
-                    chain_paper_ids = c.get("paper_ids", [])
-                    links = []
-                    for pid in chain_paper_ids:
-                        ext = extractions.get(pid)
-                        if ext and ext.key_findings:
-                            links.append(
-                                EvidenceChainLink(
-                                    paper_id=pid,
-                                    claim=ext.key_findings[0].claim,
-                                    evidence_strength=ext.key_findings[0].evidence_strength,
-                                    year=paper_years.get(pid),
-                                )
-                            )
-
-                    all_chains.append(
-                        EvidenceChain(
-                            chain_id=f"chain_{chain_counter}",
-                            theme=theme.name,
-                            description=c.get("description", ""),
-                            links=links,
-                            chain_type=c.get("chain_type", "progressive"),
-                            paper_ids=chain_paper_ids,
-                        )
+                async with gate:
+                    response = await self.llm.generate_structured(
+                        prompt=prompt,
+                        response_model=ChainResult,
+                        system=EVIDENCE_CHAIN_SYSTEM_PROMPT,
                     )
-
             except Exception as e:
                 logger.warning("evidence_chains.build_failed", theme=theme.name, error=str(e))
+                return []
+            chains: list[dict[str, Any]] = response.parsed.chains
+            return chains
+
+        # Concurrent per theme; chain ids are numbered afterwards in theme order.
+        per_theme = await asyncio.gather(*(one(theme) for theme in themes))
+        all_chains: list[EvidenceChain] = []
+        for theme, raw_chains in zip(themes, per_theme, strict=True):
+            for c in raw_chains:
+                chain_paper_ids = c.get("paper_ids", [])
+                links = []
+                for pid in chain_paper_ids:
+                    ext = extractions.get(pid)
+                    if ext and ext.key_findings:
+                        links.append(
+                            EvidenceChainLink(
+                                paper_id=pid,
+                                claim=ext.key_findings[0].claim,
+                                evidence_strength=ext.key_findings[0].evidence_strength,
+                                year=paper_years.get(pid),
+                            )
+                        )
+
+                all_chains.append(
+                    EvidenceChain(
+                        chain_id=f"chain_{len(all_chains) + 1}",
+                        theme=theme.name,
+                        description=c.get("description", ""),
+                        links=links,
+                        chain_type=c.get("chain_type", "progressive"),
+                        paper_ids=chain_paper_ids,
+                    )
+                )
 
         logger.info("evidence_chains.built", total_chains=len(all_chains))
         return all_chains
@@ -258,16 +258,27 @@ class EvidenceChainBuilder:
             build_contradiction_enrichment_prompt,
         )
 
-        enriched: list[EnrichedContradiction] = []
+        class EnrichmentResult(AutoReviewModel):
+            methodological_differences: str = ""
+            framing_strategy: str = ""
 
-        for c in contradictions:
+        gate = asyncio.Semaphore(self.max_concurrent)
+
+        async def one(c: Contradiction) -> EnrichedContradiction:
             methods_a = [
                 extractions[pid].methods_summary for pid in c.paper_ids_a if pid in extractions
             ]
             methods_b = [
                 extractions[pid].methods_summary for pid in c.paper_ids_b if pid in extractions
             ]
-
+            base = {
+                "claim_a": c.claim_a,
+                "claim_b": c.claim_b,
+                "paper_ids_a": c.paper_ids_a,
+                "paper_ids_b": c.paper_ids_b,
+                "possible_explanation": c.possible_explanation,
+                "theme": c.theme,
+            }
             try:
                 prompt = build_contradiction_enrichment_prompt(
                     c.claim_a,
@@ -275,47 +286,24 @@ class EvidenceChainBuilder:
                     methods_a,
                     methods_b,
                 )
-
-                from autoreview.models.base import AutoReviewModel
-
-                class EnrichmentResult(AutoReviewModel):
-                    methodological_differences: str = ""
-                    framing_strategy: str = ""
-
-                response = await self.llm.generate_structured(
-                    prompt=prompt,
-                    response_model=EnrichmentResult,
-                    system=CONTRADICTION_ENRICHMENT_SYSTEM_PROMPT,
-                )
-                result: EnrichmentResult = response.parsed
-
-                enriched.append(
-                    EnrichedContradiction(
-                        claim_a=c.claim_a,
-                        claim_b=c.claim_b,
-                        paper_ids_a=c.paper_ids_a,
-                        paper_ids_b=c.paper_ids_b,
-                        possible_explanation=c.possible_explanation,
-                        theme=c.theme,
-                        methodological_differences=result.methodological_differences,
-                        framing_strategy=result.framing_strategy,
+                async with gate:
+                    response = await self.llm.generate_structured(
+                        prompt=prompt,
+                        response_model=EnrichmentResult,
+                        system=CONTRADICTION_ENRICHMENT_SYSTEM_PROMPT,
                     )
-                )
-
+                result: EnrichmentResult = response.parsed
             except Exception as e:
                 logger.warning("contradiction_enrichment.failed", error=str(e))
                 # Fall back to unenriched version
-                enriched.append(
-                    EnrichedContradiction(
-                        claim_a=c.claim_a,
-                        claim_b=c.claim_b,
-                        paper_ids_a=c.paper_ids_a,
-                        paper_ids_b=c.paper_ids_b,
-                        possible_explanation=c.possible_explanation,
-                        theme=c.theme,
-                    )
-                )
+                return EnrichedContradiction(**base)
+            return EnrichedContradiction(
+                **base,
+                methodological_differences=result.methodological_differences,
+                framing_strategy=result.framing_strategy,
+            )
 
+        enriched = list(await asyncio.gather(*(one(c) for c in contradictions)))
         return enriched
 
     def detect_temporal_progressions(

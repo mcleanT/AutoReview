@@ -22,6 +22,7 @@ from autoreview.models.enrichment import CorpusExpansionResult, SectionEnrichmen
 from autoreview.models.narrative import NarrativePlan
 from autoreview.models.paper import CandidatePaper, ScreenedPaper
 from autoreview.models.visuals import FigureMetadata, TableMetadata
+from autoreview.search.outcomes import QueryOutcome, StageYield
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +117,10 @@ class KnowledgeBase(TimestampedModel):
     full_draft: str | None = None
     critique_history: list[CritiqueReport] = Field(default_factory=list)
     comprehensiveness_checks: list[ComprehensiveCheckResult] = Field(default_factory=list)
+    #: What each source answered, per query and stage. Empty on a snapshot from before it existed.
+    search_outcomes: list[QueryOutcome] = Field(default_factory=list)
+    #: What each searching stage added.
+    stage_yields: list[StageYield] = Field(default_factory=list)
     current_phase: PipelinePhase = PipelinePhase.INITIALIZED
     iteration_counts: dict[str, int] = Field(default_factory=dict)
     audit_log: list[AuditEntry] = Field(default_factory=list)

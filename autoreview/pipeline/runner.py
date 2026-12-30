@@ -34,6 +34,9 @@ def _node_summary(name: str, kb: KnowledgeBase) -> str:
         f"{len(kb.evidence_map.contradictions) if kb.evidence_map else 0} contradictions, "
         f"{len(kb.figures)} figures",
         "gap_search": f"{len(kb.evidence_map.gaps) if kb.evidence_map else 0} gaps identified",
+        "evidence_chains": (
+            f"{len(kb.evidence_map.evidence_chains) if kb.evidence_map else 0} evidence chains"
+        ),
         "draft_outline": (
             f"{len(kb.draft_outline.get('sections', [])) if isinstance(kb.draft_outline, dict) else 0}"  # noqa: E501
             " sections (draft)"
@@ -132,10 +135,18 @@ def build_pipeline(llm: Any, config: DomainConfig) -> tuple[DAGRunner, PipelineN
     dag.add_node(
         "extraction", nodes.extraction, dependencies=["full_text_retrieval"], timeout_seconds=7200
     )
-    dag.add_node("clustering", nodes.clustering, dependencies=["extraction"], timeout_seconds=1200)
+    # Clustering makes one contradiction call per theme; 1200 s ran out on 10 themes
+    # (live 2026-10-22) even before those calls ran concurrently.
+    dag.add_node("clustering", nodes.clustering, dependencies=["extraction"], timeout_seconds=3600)
     dag.add_node("gap_search", nodes.gap_search, dependencies=["clustering"], timeout_seconds=3600)
     dag.add_node(
-        "draft_outline", nodes.draft_outline, dependencies=["gap_search"], timeout_seconds=600
+        "evidence_chains",
+        nodes.evidence_chains,
+        dependencies=["gap_search"],
+        timeout_seconds=3600,
+    )
+    dag.add_node(
+        "draft_outline", nodes.draft_outline, dependencies=["evidence_chains"], timeout_seconds=600
     )
     dag.add_node(
         "contextual_enrichment",
@@ -193,6 +204,8 @@ async def run_pipeline(
     kb: KnowledgeBase,
     start_from: str | None = None,
     skip_nodes: set[str] | None = None,
+    stop_after: str | None = None,
+    keep_extractions: bool = False,
 ) -> KnowledgeBase:
     """Execute the full pipeline.
 
@@ -202,11 +215,29 @@ async def run_pipeline(
         kb: KnowledgeBase (initial or restored from snapshot).
         start_from: Optional node name to resume from.
         skip_nodes: Optional set of node names to bypass execution.
+        stop_after: Optional node name to end with: every node it does not depend on is
+            skipped, so no review text is written when it precedes ``assembly``.
+        keep_extractions: Keep the knowledge base's existing extractions and extract only
+            the papers without one.
 
     Returns:
         Updated KnowledgeBase with all results.
     """
     dag, nodes = build_pipeline(llm, config)
+    nodes.keep_extractions = keep_extractions
+    if stop_after is not None:
+        upstream = dag.upstream_nodes(stop_after)
+        if start_from is not None and start_from not in upstream:
+            # A start at or past the stop's last dependency skips everything it would run.
+            raise ValueError(
+                f"Start node '{start_from}' is neither stop node '{stop_after}' "
+                "nor a node it depends on"
+            )
+        after = set(dag.nodes) - upstream
+        skip_nodes = (skip_nodes or set()) | after
+        kb.add_audit_entry(
+            "pipeline", "stop_after", f"Stops after {stop_after}; skips {', '.join(sorted(after))}"
+        )
 
     pipeline_started = datetime.now(UTC).isoformat()
     node_records: dict[str, dict[str, Any]] = {}
@@ -263,12 +294,13 @@ async def run_pipeline(
     except Exception as e:
         logger.error("pipeline.failed", error=str(e))
         raise
-
-    # Write token usage summary
-    token_summary = nodes._global_tokens.token_summary()
-    token_summary["model"] = config.llm.model
-    token_usage_path = Path(kb.output_dir) / "token_usage.json"
-    token_usage_path.write_text(json.dumps(token_summary, indent=2))
-    logger.info("pipeline.token_usage_saved", path=str(token_usage_path))
+    finally:
+        # A failed run spent money too, so its usage is written as well.
+        token_summary = nodes._global_tokens.token_summary()
+        token_summary["model"] = config.llm.model
+        token_usage_path = Path(kb.output_dir) / "token_usage.json"
+        token_usage_path.parent.mkdir(parents=True, exist_ok=True)
+        token_usage_path.write_text(json.dumps(token_summary, indent=2))
+        logger.info("pipeline.token_usage_saved", path=str(token_usage_path))
 
     return kb

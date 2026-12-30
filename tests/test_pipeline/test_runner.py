@@ -26,6 +26,7 @@ class TestBuildPipeline:
             "extraction",
             "clustering",
             "gap_search",
+            "evidence_chains",
             "draft_outline",
             "contextual_enrichment",
             "corpus_expansion",
@@ -54,7 +55,7 @@ class TestBuildPipeline:
         assert len(order) > 0
         # All nodes should appear in the sorted order
         flat = [name for level in order for name in level]
-        assert len(flat) == 17
+        assert len(flat) == 18
 
     def test_pipeline_dependencies(self):
         """Check key dependency relationships."""
@@ -67,6 +68,9 @@ class TestBuildPipeline:
         assert "search" in dag.nodes["screening"].dependencies
         # final_polish depends on assembly (visual_audit absorbed into assembly)
         assert "assembly" in dag.nodes["final_polish"].dependencies
+        # evidence chains are writing input, built after gap_search, read by the outline
+        assert dag.nodes["evidence_chains"].dependencies == ["gap_search"]
+        assert dag.nodes["draft_outline"].dependencies == ["evidence_chains"]
 
     def test_pipeline_different_domains(self):
         """Pipeline builds correctly for all domains."""

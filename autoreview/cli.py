@@ -116,6 +116,11 @@ def run(
         None, "--date-range", help="Year range filter, e.g. '2015-2020', '-2019', '2020-'"
     ),
     depth: str = typer.Option("medium", "--depth", help="Review depth: low, medium, or deep"),
+    stop_after: str | None = typer.Option(
+        None,
+        "--stop-after",
+        help="End after this DAG node; later nodes are skipped and no review text is written",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable verbose logging"),
 ) -> None:
     """Run the full AutoReview pipeline to generate a review paper."""
@@ -182,7 +187,6 @@ def run(
 
     kb.save_snapshot("initialized")
 
-    from autoreview.output.formatter import OutputFormatter
     from autoreview.pipeline.runner import run_pipeline
 
     try:
@@ -192,18 +196,13 @@ def run(
         raise typer.Exit(code=1) from e
 
     try:
-        kb = asyncio.run(run_pipeline(llm=llm, config=config, kb=kb))
+        kb = asyncio.run(run_pipeline(llm=llm, config=config, kb=kb, stop_after=stop_after))
     except Exception as e:
         logger.error("pipeline.failed", error=str(e))
         typer.echo(f"Pipeline failed: {e}", err=True)
         raise typer.Exit(code=1) from e
 
-    formatter = OutputFormatter(style=config.writing.citation_format)
-    created = formatter.save(kb, output_dir, fmt=output_format)
-
-    typer.echo("Review paper generated successfully!")
-    for path in created:
-        typer.echo(f"  -> {path}")
+    _save_review(kb, output_dir, output_format, config, stop_after)
 
 
 @app.command()
@@ -233,6 +232,16 @@ def resume(
     depth: str | None = typer.Option(
         None, "--depth", help="Override review depth: low, medium, or deep"
     ),
+    stop_after: str | None = typer.Option(
+        None,
+        "--stop-after",
+        help="End after this DAG node; later nodes are skipped and no review text is written",
+    ),
+    keep_extractions: bool = typer.Option(
+        False,
+        "--keep-extractions",
+        help="Keep the snapshot's extractions and extract only the papers without one",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Enable verbose logging"),
 ) -> None:
     """Resume pipeline from a saved snapshot."""
@@ -250,7 +259,6 @@ def resume(
 
     from autoreview.config import load_config
     from autoreview.llm.factory import create_llm_provider
-    from autoreview.output.formatter import OutputFormatter
     from autoreview.pipeline.runner import run_pipeline
 
     config = load_config(domain=kb.domain)
@@ -295,13 +303,34 @@ def resume(
         raise typer.Exit(code=1) from e
 
     try:
-        kb = asyncio.run(run_pipeline(llm=llm, config=config, kb=kb, start_from=start_from))
+        kb = asyncio.run(
+            run_pipeline(
+                llm=llm,
+                config=config,
+                kb=kb,
+                start_from=start_from,
+                stop_after=stop_after,
+                keep_extractions=keep_extractions,
+            )
+        )
     except Exception as e:
         typer.echo(f"Pipeline failed: {e}", err=True)
         raise typer.Exit(code=1) from e
 
+    _save_review(kb, kb.output_dir, output_format, config, stop_after)
+
+
+def _save_review(
+    kb: Any, output_dir: str, output_format: str, config: Any, stop_after: str | None
+) -> None:
+    """Write the review text, unless the run stopped before any was written."""
+    if stop_after is not None and not kb.full_draft:
+        typer.echo(f"Stopped after {stop_after} as asked; no review text was written.")
+        return
+    from autoreview.output.formatter import OutputFormatter
+
     formatter = OutputFormatter(style=config.writing.citation_format)
-    created = formatter.save(kb, kb.output_dir, fmt=output_format)
+    created = formatter.save(kb, output_dir, fmt=output_format)
 
     typer.echo("Review paper generated successfully!")
     for path in created:

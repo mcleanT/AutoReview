@@ -8,6 +8,7 @@ from typing import Any
 import structlog
 
 from autoreview.models.paper import CandidatePaper
+from autoreview.search.outcomes import QueryOutcome, SearchOutcome, failure_outcome
 
 logger = structlog.get_logger()
 
@@ -142,12 +143,49 @@ def _filter_by_year(
     return filtered
 
 
-class SearchAggregator:
-    """Aggregates results from multiple search sources with deduplication."""
+def drop_known_papers(
+    papers: list[CandidatePaper], corpus: list[CandidatePaper]
+) -> list[CandidatePaper]:
+    """The papers not already in ``corpus``, matched on DOI, PMID or normalized title.
 
-    def __init__(self, sources: list[Any] | None = None, date_range: str | None = None) -> None:
+    Every later search round uses this, so a retry neither re-screens nor re-extracts a paper
+    the review already holds, and a paper with no DOI is matched too.
+    """
+    dois = {p.doi.lower().strip() for p in corpus if p.doi}
+    pmids = {str(p.external_ids["pmid"]) for p in corpus if p.external_ids.get("pmid")}
+    titles = {_normalize_title(p.title) for p in corpus if p.title}
+    kept: list[CandidatePaper] = []
+    for paper in papers:
+        if paper.doi and paper.doi.lower().strip() in dois:
+            continue
+        pmid = paper.external_ids.get("pmid")
+        if pmid and str(pmid) in pmids:
+            continue
+        if paper.title and _normalize_title(paper.title) in titles:
+            continue
+        kept.append(paper)
+    return kept
+
+
+class SearchAggregator:
+    """Aggregates results from multiple search sources with deduplication.
+
+    ``outcomes`` holds what each source answered per query; ``n_raw`` and ``n_after_year_filter``
+    what the last search returned before and after the year filter. ``None`` before any search.
+    """
+
+    def __init__(
+        self,
+        sources: list[Any] | None = None,
+        date_range: str | None = None,
+        stage: str = "search",
+    ) -> None:
         self.sources: list[Any] = sources or []
         self._year_from, self._year_to = _parse_date_range(date_range)
+        self.stage = stage
+        self.outcomes: list[QueryOutcome] = []
+        self.n_raw: int | None = None
+        self.n_after_year_filter: int | None = None
 
     def add_source(self, source: Any) -> None:
         self.sources.append(source)
@@ -159,13 +197,25 @@ class SearchAggregator:
     ) -> list[CandidatePaper]:
         tasks = []
         source_names = []
+        asked: list[Any] = []
+        self.n_raw = 0
+        self.n_after_year_filter = 0
         for source in self.sources:
             name = source.source_name
             qs = queries_by_source.get(name, [])
             if not qs:
+                self.outcomes.append(
+                    QueryOutcome(
+                        stage=self.stage,
+                        source=name,
+                        outcome=SearchOutcome.UNSUPPORTED,
+                        detail="no queries were written for this source",
+                    )
+                )
                 continue
             tasks.append(source.search(qs, max_results_per_source))
             source_names.append(name)
+            asked.append(source)
 
         if not tasks:
             logger.warning("aggregator.no_sources_with_queries")
@@ -174,11 +224,14 @@ class SearchAggregator:
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
         all_papers: list[CandidatePaper] = []
-        for name, result in zip(source_names, results, strict=False):
+        for name, source, result in zip(source_names, asked, results, strict=False):
+            self.outcomes.extend(self._source_rows(name, source, result))
             if isinstance(result, BaseException):
                 logger.error("aggregator.source_failed", source=name, error=str(result))
                 continue
             filtered = _filter_by_year(result, self._year_from, self._year_to)
+            self.n_raw += len(result)
+            self.n_after_year_filter += len(filtered)
             logger.info(
                 "aggregator.source_results",
                 source=name,
@@ -192,6 +245,35 @@ class SearchAggregator:
             "aggregator.complete", total_raw=len(all_papers), deduplicated=len(deduplicated)
         )
         return deduplicated
+
+    def _source_rows(self, name: str, source: Any, result: Any) -> list[QueryOutcome]:
+        """What this source reported, stamped with the stage, plus a row if it raised.
+
+        A source that reports nothing and returned nothing is not known to have found nothing.
+        """
+        drain = getattr(source, "drain_outcomes", None)
+        rows = list(drain()) if callable(drain) else []
+        out = [row.model_copy(update={"stage": self.stage}) for row in rows]
+        if isinstance(result, BaseException):
+            out.append(
+                QueryOutcome(
+                    stage=self.stage,
+                    source=name,
+                    outcome=failure_outcome(result),
+                    detail=str(result)[:300] or type(result).__name__,
+                )
+            )
+        elif not callable(drain):
+            out.append(
+                QueryOutcome(
+                    stage=self.stage,
+                    source=name,
+                    outcome=SearchOutcome.HITS if result else SearchOutcome.UNSUPPORTED,
+                    hits=len(result) if result else None,
+                    detail=None if result else "source reports no per-query outcome",
+                )
+            )
+        return out
 
     def _deduplicate(self, papers: list[CandidatePaper]) -> list[CandidatePaper]:
         doi_groups: dict[str, list[CandidatePaper]] = {}

@@ -9,6 +9,7 @@ from typing import Any
 import structlog
 
 from autoreview.models.paper import CandidatePaper
+from autoreview.search.outcomes import RecordsOutcomes
 from autoreview.search.rate_limiter import RateLimiter
 
 logger = structlog.get_logger()
@@ -17,7 +18,7 @@ _MAX_RETRIES = 3
 _RETRY_BACKOFF = [2.0, 5.0, 10.0]
 
 
-class OpenAlexSearch:
+class OpenAlexSearch(RecordsOutcomes):
     """OpenAlex search via pyalex (wrapped in executor since it's sync)."""
 
     def __init__(self, email: str | None = None) -> None:
@@ -57,7 +58,8 @@ class OpenAlexSearch:
                     time.sleep(_RETRY_BACKOFF[attempt])
                 else:
                     logger.error("openalex.search_failed", query=query[:80], error=str(e))
-                    return []
+                    # Raised, not []: 124 failures read as empty results in one run.
+                    raise
         return []
 
     def _parse_work(self, work: dict[str, Any]) -> CandidatePaper | None:
@@ -131,8 +133,10 @@ class OpenAlexSearch:
                 )
             except Exception as e:
                 logger.warning("openalex.search_error", query=query[:80], error=str(e))
+                self.record_failure(query, e)
                 continue
             papers = [p for w in works if (p := self._parse_work(w)) is not None]
+            self.record_answer(query, len(papers))
             all_papers.extend(papers)
             logger.info("openalex.search", query=query[:80], results=len(papers))
 

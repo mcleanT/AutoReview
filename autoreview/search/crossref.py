@@ -9,6 +9,7 @@ import httpx
 import structlog
 
 from autoreview.models.paper import CandidatePaper
+from autoreview.search.outcomes import RecordsOutcomes, body_failure, stated_total
 from autoreview.search.rate_limiter import RateLimiter
 
 logger = structlog.get_logger()
@@ -43,7 +44,7 @@ def _parse_year(data: dict[str, Any]) -> int | None:
     return None
 
 
-class CrossRefSearch:
+class CrossRefSearch(RecordsOutcomes):
     """CrossRef search via REST API (httpx, async).
 
     Uses the CrossRef polite pool via the ``mailto`` query parameter for
@@ -143,6 +144,7 @@ class CrossRefSearch:
                     resp = await client.get(CROSSREF_API_BASE, params=params)
                     if resp.status_code == 429:
                         logger.warning("crossref.rate_limited", query=query[:80])
+                        self.record_failure(query, "HTTP 429")
                         continue
                     resp.raise_for_status()
                     data = resp.json()
@@ -152,14 +154,29 @@ class CrossRefSearch:
                         status=e.response.status_code,
                         query=query[:80],
                     )
+                    self.record_failure(query, f"HTTP {e.response.status_code}")
                     continue
                 except httpx.RequestError as e:
                     logger.warning("crossref.request_error", error=str(e), query=query[:80])
+                    self.record_failure(query, e)
+                    continue
+                except ValueError as e:
+                    logger.warning("crossref.bad_body", error=str(e), query=query[:80])
+                    self.record_failure(query, f"unreadable body: {e}")
                     continue
 
-                items = data.get("message", {}).get("items", [])
+                message = data.get("message") if isinstance(data, dict) else None
+                if not isinstance(message, dict):
+                    self.record_failure(query, "response body has no message object")
+                    continue
+                total = stated_total(message.get("total-results"))
+                items = message.get("items")
+                failure = body_failure(items, total)
+                if failure is not None:
+                    self.record_failure(query, failure)
+                    continue
                 query_papers: list[CandidatePaper] = []
-                for item in items:
+                for item in items or []:
                     doi_key = (item.get("DOI") or "").lower().strip()
                     if doi_key and doi_key in seen_dois:
                         continue
@@ -170,6 +187,7 @@ class CrossRefSearch:
                         query_papers.append(paper)
 
                 logger.info("crossref.search", query=query[:80], results=len(query_papers))
+                self.record_answer(query, len(query_papers), total=total)
                 papers.extend(query_papers)
 
         logger.info("crossref.search.complete", total_papers=len(papers))

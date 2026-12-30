@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from typing import Any
 
 import structlog
@@ -28,6 +29,8 @@ from autoreview.llm.prompts.outline import ReviewOutline
 from autoreview.models.enrichment import CorpusExpansionResult, SectionEnrichment
 from autoreview.models.knowledge_base import KnowledgeBase, PipelinePhase
 from autoreview.models.paper import CandidatePaper
+from autoreview.search.aggregator import drop_known_papers
+from autoreview.search.outcomes import QueryOutcome, failure_outcome, record_stage
 from autoreview.validation.citation_validator import CitationValidator
 from autoreview.writing.assembler import DraftAssembler
 from autoreview.writing.narrative_architect import NarrativeArchitect
@@ -275,9 +278,12 @@ def _add_navigation(draft: str) -> str:
 class PipelineNodes:
     """Collection of pipeline node functions."""
 
-    def __init__(self, llm: Any, config: DomainConfig) -> None:
+    def __init__(self, llm: Any, config: DomainConfig, keep_extractions: bool = False) -> None:
         self.llm = llm
         self.config = config
+        # Asked for on resume only: a snapshot's extractions may predate the full texts a
+        # resumed full_text_retrieval adds, so keeping them is the caller's decision.
+        self.keep_extractions = keep_extractions
         self._global_tokens = _GlobalTokenAccumulator(
             budget=config.llm.token_budget,
         )
@@ -287,7 +293,10 @@ class PipelineNodes:
 
     async def query_expansion(self, kb: KnowledgeBase) -> None:
         """Node: Generate search queries and scope document."""
-        from autoreview.llm.prompts.query_expansion import build_query_expansion_prompt
+        from autoreview.llm.prompts.query_expansion import (
+            build_query_expansion_prompt,
+            complete_search_queries,
+        )
 
         prompt = build_query_expansion_prompt(
             kb.topic,
@@ -303,6 +312,8 @@ class PipelineNodes:
             pubmed_queries: list[str] = Field(default_factory=list)
             semantic_scholar_queries: list[str] = Field(default_factory=list)
             openalex_queries: list[str] = Field(default_factory=list)
+            europe_pmc_queries: list[str] = Field(default_factory=list)
+            crossref_queries: list[str] = Field(default_factory=list)
             scope_document: str = ""
 
         response = await self.llm.generate_structured(
@@ -315,11 +326,16 @@ class PipelineNodes:
         )
         result: QueryExpansionResult = response.parsed
 
-        kb.search_queries = {
-            "pubmed": result.pubmed_queries,
-            "semantic_scholar": result.semantic_scholar_queries,
-            "openalex": result.openalex_queries,
-        }
+        kb.search_queries = complete_search_queries(
+            {
+                "pubmed": result.pubmed_queries,
+                "semantic_scholar": result.semantic_scholar_queries,
+                "openalex": result.openalex_queries,
+                "europe_pmc": result.europe_pmc_queries,
+                "crossref": result.crossref_queries,
+            },
+            date_range=self.config.search.date_range,
+        )
         kb.scope_document = result.scope_document
         kb.current_phase = PipelinePhase.QUERY_EXPANSION
         kb.add_audit_entry(
@@ -359,9 +375,19 @@ class PipelineNodes:
         sources = build_search_sources(all_dbs)
 
         agg = SearchAggregator(sources=sources, date_range=self.config.search.date_range)
+        started = time.monotonic()
         kb.candidate_papers = await agg.search(
             kb.search_queries,
             max_results_per_source=self.config.search.max_results_per_source,
+        )
+        record_stage(
+            kb,
+            "search",
+            agg,
+            requested=all_dbs,
+            sources=sources,
+            n_candidates_added=len(kb.candidate_papers),
+            seconds=time.monotonic() - started,
         )
         kb.current_phase = PipelinePhase.SEARCH
         kb.add_audit_entry("search", "complete", f"Found {len(kb.candidate_papers)} papers")
@@ -445,12 +471,17 @@ class PipelineNodes:
                 for p in kb.candidate_papers
                 if p.title
             }
+            snowball_rows: list[Any] = []
+            snowball_started = time.monotonic()
+            snowball_screened: list[Any] = []
+            new_candidates = []
             try:
                 new_candidates = await snowball_papers(
                     seed_papers=[sp.paper for sp in top_papers],
                     config=SnowballConfig(max_seed_papers=10),
                     existing_dois=existing_dois,
                     existing_titles=existing_titles,
+                    outcomes=snowball_rows,
                 )
                 if new_candidates:
                     kb.candidate_papers.extend(new_candidates)
@@ -465,6 +496,7 @@ class PipelineNodes:
                             threshold=self.config.search.relevance_threshold,
                         )
                         kb.screened_papers.extend(screened_new)
+                        snowball_screened = list(screened_new)
                         logger.info(
                             "screening.snowball_screened",
                             added=len(screened_new),
@@ -477,6 +509,22 @@ class PipelineNodes:
                         )
             except Exception as e:
                 logger.warning("screening.snowball_failed", error=str(e))
+                snowball_rows.append(
+                    QueryOutcome(
+                        stage="snowball",
+                        source="semantic_scholar",
+                        outcome=failure_outcome(e),
+                        detail=str(e)[:300] or type(e).__name__,
+                    )
+                )
+            kb.search_outcomes.extend(snowball_rows)
+            record_stage(
+                kb,
+                "snowball",
+                n_candidates_added=len(new_candidates),
+                screened=snowball_screened,
+                seconds=time.monotonic() - snowball_started,
+            )
 
     async def full_text_retrieval(
         self,
@@ -559,6 +607,16 @@ class PipelineNodes:
 
         mode = self.config.extraction.extraction_mode
         papers = kb.screened_papers
+        if not self.keep_extractions and kb.extractions:
+            # Extracted again from scratch: a paper that fails now has no extraction, rather
+            # than silently keeping one that may predate its full text.
+            logger.info("extraction.discarded_existing", discarded=len(kb.extractions))
+            kb.extractions = {}
+        if self.keep_extractions and mode not in ("programmatic", "hybrid") and kb.extractions:
+            # A resume that asked to keep extractions extracts only the missing papers.
+            screened = len(papers)
+            papers = [sp for sp in papers if sp.paper.id not in kb.extractions]
+            logger.info("extraction.kept_existing", kept=screened - len(papers))
         logger.info("extraction.start", mode=mode, papers=len(papers))
 
         # ── Programmatic or hybrid: run deterministic extractor first ──
@@ -666,11 +724,9 @@ class PipelineNodes:
             )
 
     async def clustering(self, kb: KnowledgeBase) -> None:
-        """Node: Thematic clustering + contradiction detection + gap analysis + evidence chains."""
-        from autoreview.analysis.evidence_chains import EvidenceChainBuilder
-
+        """Node: Thematic clustering + contradiction detection + gap analysis."""
         tracker = _TokenAccumulator(self.llm, self._global_tokens, node_name="clustering")
-        clusterer = ThematicClusterer(tracker)
+        clusterer = ThematicClusterer(tracker, max_concurrent=self._effective_max_concurrent())
         gap_detector = GapDetector(tracker)
 
         evidence_map = await clusterer.build_evidence_map(
@@ -685,8 +741,50 @@ class PipelineNodes:
         evidence_map.gaps = gaps
         evidence_map.coverage_score = coverage
 
-        # Build evidence chains and enrich contradictions
-        chain_builder = EvidenceChainBuilder(tracker)
+        kb.evidence_map = evidence_map
+
+        # Generate figures from clustering data (sub-step, no LLM calls)
+        from autoreview.figures.generators import generate_all_figures
+
+        kb.figures = generate_all_figures(kb)
+        logger.info("clustering.figures_generated", n_figures=len(kb.figures))
+
+        kb.current_phase = PipelinePhase.CLUSTERING
+        kb.add_audit_entry(
+            "clustering",
+            "complete",
+            f"Themes: {len(evidence_map.themes)}, Gaps: {len(gaps)}, Coverage: {coverage:.2f}"
+            + (
+                f", {len(evidence_map.unthemed_paper_ids)} unthemed of "
+                f"{evidence_map.clustering_coverage.get('papers', len(kb.extractions))} papers "
+                f"(ids in evidence_map.unthemed_paper_ids)"
+                if evidence_map.unthemed_paper_ids
+                else ""
+            ),
+            tracker.usage,
+        )
+
+    async def evidence_chains(self, kb: KnowledgeBase) -> None:
+        """Node: evidence chains, enriched contradictions and temporal progressions.
+
+        Only the writing nodes read these, so they run after gap_search rather than inside
+        clustering, where their per-theme calls pushed the node past its time limit (live
+        2026-10-22) and a run stopped after gap_search paid for output it discarded.
+        """
+        from autoreview.analysis.evidence_chains import EvidenceChainBuilder
+
+        if kb.evidence_map is None:
+            kb.add_audit_entry("evidence_chains", "skipped", "No evidence map")
+            return
+        if not self.config.writing.evidence_chains:
+            kb.add_audit_entry("evidence_chains", "skipped", "writing.evidence_chains is off")
+            return
+
+        tracker = _TokenAccumulator(self.llm, self._global_tokens, node_name="evidence_chains")
+        chain_builder = EvidenceChainBuilder(
+            tracker, max_concurrent=self._effective_max_concurrent()
+        )
+        evidence_map = kb.evidence_map
         paper_years: dict[str, int] = {}
         for sp in kb.screened_papers:
             if sp.paper.year:
@@ -712,25 +810,17 @@ class PipelineNodes:
         )
         evidence_map.temporal_progressions = [t.model_dump() for t in progressions]
 
-        kb.evidence_map = evidence_map
-
-        # Generate figures from clustering data (sub-step, no LLM calls)
-        from autoreview.figures.generators import generate_all_figures
-
-        kb.figures = generate_all_figures(kb)
-        logger.info("clustering.figures_generated", n_figures=len(kb.figures))
-
-        kb.current_phase = PipelinePhase.CLUSTERING
         kb.add_audit_entry(
-            "clustering",
+            "evidence_chains",
             "complete",
-            f"Themes: {len(evidence_map.themes)}, Gaps: {len(gaps)}, "
-            f"Coverage: {coverage:.2f}, Chains: {len(chains)}",
+            f"Chains: {len(chains)}, Enriched contradictions: {len(enriched)}, "
+            f"Temporal progressions: {len(progressions)}",
             tracker.usage,
         )
 
     async def gap_search(self, kb: KnowledgeBase) -> None:
         """Node: Gap-aware supplementary search (conditional)."""
+        gap_started = time.monotonic()
         tracker = _TokenAccumulator(self.llm, self._global_tokens, node_name="gap_search")
         # Store pre-gap state for revalidation
         pre_gaps = list(kb.evidence_map.gaps) if kb.evidence_map and kb.evidence_map.gaps else []
@@ -781,17 +871,13 @@ class PipelineNodes:
             await self._run_benchmark_validation(kb)
             return
 
-        agg = SearchAggregator(sources=sources, date_range=self.config.search.date_range)
+        agg = SearchAggregator(
+            sources=sources, date_range=self.config.search.date_range, stage="gap_search"
+        )
         new_papers = await agg.search(gap_queries, max_results_per_source=200)
 
-        # Deduplicate by DOI against existing corpus
-        existing_dois: set[str] = set()
-        for p in kb.candidate_papers:
-            if p.doi:
-                existing_dois.add(p.doi.lower().strip())
-        new_papers = [
-            p for p in new_papers if not p.doi or p.doi.lower().strip() not in existing_dois
-        ]
+        # Deduplicate against existing corpus
+        new_papers = drop_known_papers(new_papers, kb.candidate_papers)
 
         # Screen and extract new papers
         screener = PaperScreener(tracker)
@@ -814,6 +900,18 @@ class PipelineNodes:
         kb.candidate_papers.extend(new_papers)
         kb.screened_papers.extend(new_screened)
         kb.extractions.update(new_extractions)
+        record_stage(
+            kb,
+            "gap_search",
+            agg,
+            requested=gap_dbs,
+            sources=sources,
+            n_candidates_added=len(new_papers),
+            screened=new_screened,
+            n_extractions_added=len(new_extractions),
+            usage=tracker.usage,
+            seconds=time.monotonic() - gap_started,
+        )
 
         kb.current_phase = PipelinePhase.GAP_SEARCH
         kb.add_audit_entry(
@@ -1110,12 +1208,19 @@ class PipelineNodes:
             query_strings = [q.query for q in section_queries.queries]
             queries_by_source: dict[str, list[str]] = {db: query_strings for db in all_dbs}
 
-            agg = SearchAggregator(sources=sources, date_range=self.config.search.date_range)
+            agg = SearchAggregator(
+                sources=sources,
+                date_range=self.config.search.date_range,
+                stage="contextual_enrichment",
+            )
             new_papers = await agg.search(queries_by_source, max_results_per_source=50)
+            kb.search_outcomes.extend(agg.outcomes)
 
             # Deduplicate against existing corpus
             unique_papers = [
-                p for p in new_papers if not p.doi or p.doi.lower().strip() not in existing_dois
+                p
+                for p in drop_known_papers(new_papers, kb.candidate_papers)
+                if not p.doi or p.doi.lower().strip() not in existing_dois
             ]
 
             # Screen with lower threshold (2 instead of 3) — we want adjacent material
@@ -1280,18 +1385,14 @@ class PipelineNodes:
         unique_queries = list(dict.fromkeys(all_queries))
         queries_by_source: dict[str, list[str]] = {db: unique_queries for db in all_dbs}
 
-        agg = SearchAggregator(sources=sources, date_range=self.config.search.date_range)
+        expansion_started = time.monotonic()
+        agg = SearchAggregator(
+            sources=sources, date_range=self.config.search.date_range, stage="corpus_expansion"
+        )
         new_papers = await agg.search(queries_by_source, max_results_per_source=30)
 
-        # 3. Deduplicate against existing corpus by DOI
-        existing_dois: set[str] = set()
-        for p in kb.candidate_papers:
-            if p.doi:
-                existing_dois.add(p.doi.lower().strip())
-
-        unique_papers = [
-            p for p in new_papers if not p.doi or p.doi.lower().strip() not in existing_dois
-        ]
+        # 3. Deduplicate against existing corpus
+        unique_papers = drop_known_papers(new_papers, kb.candidate_papers)
 
         # 4. Screen at standard threshold — these are evidence papers
         screener = PaperScreener(tracker)
@@ -1317,6 +1418,16 @@ class PipelineNodes:
         kb.candidate_papers.extend(unique_papers)
         kb.screened_papers.extend(new_screened)
         kb.extractions.update(new_extractions)
+        record_stage(
+            kb,
+            "corpus_expansion",
+            agg,
+            n_candidates_added=len(unique_papers),
+            screened=new_screened,
+            n_extractions_added=len(new_extractions),
+            usage=tracker.usage,
+            seconds=time.monotonic() - expansion_started,
+        )
 
         # 7. Track new paper IDs per section (new papers already written to kb.extractions above)
         # In the two-pass flow, corpus_expansion runs before final_outline, so we do NOT
@@ -1471,8 +1582,11 @@ class PipelineNodes:
 
         new_papers: list[CandidatePaper] = []
         if sources:
-            agg = SearchAggregator(sources=sources, date_range=self.config.search.date_range)
+            agg = SearchAggregator(
+                sources=sources, date_range=self.config.search.date_range, stage="passage_search"
+            )
             new_papers = await agg.search(queries_by_source, max_results_per_source=50)
+            kb.search_outcomes.extend(agg.outcomes)
 
         # 5. Citation snowballing from top-10 most-cited S2 papers in corpus
         try:
@@ -1495,14 +1609,8 @@ class PipelineNodes:
         except Exception as e:
             logger.warning("passage_search.snowball_failed", error=str(e))
 
-        # 6. Deduplicate by DOI, then screen and extract new papers
-        existing_dois: set[str] = set()
-        for p in kb.candidate_papers:
-            if p.doi:
-                existing_dois.add(p.doi.lower().strip())
-        new_papers = [
-            p for p in new_papers if not p.doi or p.doi.lower().strip() not in existing_dois
-        ]
+        # 6. Deduplicate against the corpus, then screen and extract new papers
+        new_papers = drop_known_papers(new_papers, kb.candidate_papers)
 
         screener = PaperScreener(tracker)
         new_screened = await screener.screen(

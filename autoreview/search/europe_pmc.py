@@ -7,9 +7,13 @@ import httpx
 import structlog
 
 from autoreview.models.paper import CandidatePaper
+from autoreview.search.outcomes import RecordsOutcomes, body_failure, stated_total
 from autoreview.search.rate_limiter import RateLimiter
 
 logger = structlog.get_logger()
+
+#: A query that keeps answering 429 ends here as FAILED rather than waiting forever.
+_MAX_RATE_LIMITED = 5
 
 EUROPE_PMC_API_BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest"
 
@@ -17,7 +21,7 @@ EUROPE_PMC_API_BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest"
 _RATE_LIMIT = 8.0
 
 
-class EuropePMCSearch:
+class EuropePMCSearch(RecordsOutcomes):
     """Europe PMC search via REST API (httpx).
 
     Europe PMC indexes 40M+ life sciences literature records including
@@ -112,6 +116,9 @@ class EuropePMCSearch:
             for query in queries:
                 cursor_mark = "*"
                 query_papers: list[CandidatePaper] = []
+                rate_limited = 0
+                failure: BaseException | str | None = None
+                total: int | None = None
 
                 while len(query_papers) < per_query_max:
                     await self._limiter.acquire()
@@ -130,6 +137,10 @@ class EuropePMCSearch:
                         )
                         if resp.status_code == 429:
                             logger.warning("europe_pmc.rate_limited", query=query[:80])
+                            rate_limited += 1
+                            if rate_limited >= _MAX_RATE_LIMITED:
+                                failure = f"HTTP 429 on {rate_limited} attempts"
+                                break
                             await asyncio.sleep(5)
                             continue
                         resp.raise_for_status()
@@ -140,14 +151,27 @@ class EuropePMCSearch:
                             status=e.response.status_code,
                             query=query[:80],
                         )
+                        failure = f"HTTP {e.response.status_code}"
                         break
                     except httpx.RequestError as e:
                         logger.warning("europe_pmc.request_error", error=str(e), query=query[:80])
+                        failure = e
+                        break
+                    except ValueError as e:
+                        logger.warning("europe_pmc.bad_body", error=str(e), query=query[:80])
+                        failure = f"unreadable body: {e}"
                         break
 
-                    result_list = data.get("resultList", {})
-                    results = result_list.get("result", []) if result_list else []
-                    if not results:
+                    if not isinstance(data, dict):
+                        failure = "response body is not an object"
+                        break
+                    page_total = stated_total(data.get("hitCount"))
+                    if page_total is not None:
+                        total = page_total
+                    result_list = data.get("resultList")
+                    results = result_list.get("result") if isinstance(result_list, dict) else None
+                    failure = body_failure(results, page_total, first_page=cursor_mark == "*")
+                    if failure is not None or not results:
                         break
 
                     for r in results:
@@ -173,11 +197,14 @@ class EuropePMCSearch:
                     cursor_mark = next_cursor
 
                     # Check if we've consumed all available results
-                    hit_count = data.get("hitCount", 0)
-                    if len(query_papers) >= hit_count:
+                    if len(query_papers) >= (page_total or 0):
                         break
 
                 logger.info("europe_pmc.search", query=query[:80], results=len(query_papers))
+                if failure is not None:
+                    self.record_stopped(query, len(query_papers), failure, total=total)
+                else:
+                    self.record_answer(query, len(query_papers), total=total)
                 papers.extend(query_papers)
 
         logger.info("europe_pmc.search.complete", total_papers=len(papers))

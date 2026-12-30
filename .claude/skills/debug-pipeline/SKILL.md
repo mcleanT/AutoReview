@@ -20,8 +20,9 @@ The pipeline is a linear DAG of 15 nodes. Each node receives a `KnowledgeBase` i
 | 3 | `screening` | `SCREENING` | `candidate_papers`, `scope_document` | `screened_papers` | `TokenBudgetExceeded` on large corpus; LLM batch scoring errors |
 | 4 | `full_text_retrieval` | `FULL_TEXT_RETRIEVAL` | `screened_papers` | `screened_papers[].paper.full_text` (mutated in-place) | Network timeouts; missing `UNPAYWALL_EMAIL` / `ELSEVIER_API_KEY`; non-fatal (graceful degradation) |
 | 5 | `extraction` | `EXTRACTION` | `screened_papers` | `extractions` (dict of `PaperExtraction`) | `TokenBudgetExceeded`; LLM structured output failures on individual papers; concurrent task errors |
-| 6 | `clustering` | `CLUSTERING` | `extractions`, `scope_document` | `evidence_map` (themes, contradictions, gaps, chains) | LLM output too large; evidence map validation errors; empty extractions dict |
+| 6 | `clustering` | `CLUSTERING` | `extractions`, `scope_document` | `evidence_map` (themes, contradictions, gaps) | LLM output too large; evidence map validation errors; empty extractions dict |
 | 7 | `gap_search` | `GAP_SEARCH` | `evidence_map.gaps` | Additional papers added to `candidate_papers`, `screened_papers`, `extractions` | Search API failures; remediation dispatcher round limits exceeded |
+| 7b | `evidence_chains` | `CLUSTERING` (no phase of its own) | `evidence_map`, `extractions` | `evidence_map.evidence_chains`, `enriched_contradictions`, `temporal_progressions` (writing input only; skipped by `--stop-after gap_search` and `writing.evidence_chains: false`) | Per-theme LLM failures logged and skipped |
 | 8 | `outline` | `OUTLINE` | `evidence_map`, `scope_document` | `outline` (serialized `ReviewOutline`) | Critique loop not converging; missing required sections from config |
 | 9 | `narrative_planning` | `NARRATIVE_PLANNING` | `outline`, `evidence_map`, `scope_document` | `narrative_plan` | LLM structured output parse error; `ReviewOutline.model_validate` fails on corrupted outline |
 | 10 | `contextual_enrichment` | `CONTEXTUAL_ENRICHMENT` | `outline`, `narrative_plan`, `scope_document` | `contextual_enrichment` (dict of `SectionEnrichment`) | No search sources available (skipped gracefully); API rate limits |
@@ -35,7 +36,7 @@ The pipeline is a linear DAG of 15 nodes. Each node receives a `KnowledgeBase` i
 
 ```
 query_expansion -> search -> screening -> full_text_retrieval -> extraction
-    -> clustering -> gap_search -> outline -> narrative_planning
+    -> clustering -> gap_search -> evidence_chains -> outline -> narrative_planning
     -> contextual_enrichment -> corpus_expansion -> section_writing
     -> passage_search -> assembly -> final_polish
 ```

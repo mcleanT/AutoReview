@@ -127,7 +127,7 @@ class TestSnowballPapers:
         cit_paper = _make_s2_paper(paper_id="cit1", title="Citing Paper", doi="10.1/cit1")
 
         # _fetch_related is called twice per seed: once for references, once for citations
-        async def fake_fetch(paper_id, endpoint, limit, client, limiter):
+        async def fake_fetch(paper_id, endpoint, limit, client, limiter, outcomes=None):
             if endpoint == "references":
                 return [ref_paper]
             elif endpoint == "citations":
@@ -152,7 +152,7 @@ class TestSnowballPapers:
         """Papers whose DOIs are in existing_dois are excluded from results."""
         ref_paper = _make_s2_paper(paper_id="ref1", title="Referenced Paper", doi="10.1/ref1")
 
-        async def fake_fetch(paper_id, endpoint, limit, client, limiter):
+        async def fake_fetch(paper_id, endpoint, limit, client, limiter, outcomes=None):
             if endpoint == "references":
                 return [ref_paper]
             return []
@@ -176,7 +176,7 @@ class TestSnowballPapers:
         """Papers without DOIs are deduped by normalized title."""
         ref_paper = _make_s2_paper(paper_id="ref1", title="No DOI Paper", doi=None)
 
-        async def fake_fetch(paper_id, endpoint, limit, client, limiter):
+        async def fake_fetch(paper_id, endpoint, limit, client, limiter, outcomes=None):
             if endpoint == "references":
                 return [ref_paper]
             return []
@@ -200,7 +200,7 @@ class TestSnowballPapers:
         """Only max_seed_papers seeds are processed."""
         call_count = 0
 
-        async def fake_fetch(paper_id, endpoint, limit, client, limiter):
+        async def fake_fetch(paper_id, endpoint, limit, client, limiter, outcomes=None):
             nonlocal call_count
             call_count += 1
             return []
@@ -221,7 +221,7 @@ class TestSnowballPapers:
         """Seeds without an s2_id or DOI are skipped gracefully."""
         call_count = 0
 
-        async def fake_fetch(paper_id, endpoint, limit, client, limiter):
+        async def fake_fetch(paper_id, endpoint, limit, client, limiter, outcomes=None):
             nonlocal call_count
             call_count += 1
             return []
@@ -248,7 +248,7 @@ class TestSnowballPapers:
         """Same paper appearing in refs of two seeds is returned only once."""
         shared_paper = _make_s2_paper(paper_id="shared", title="Shared Paper", doi="10.1/shared")
 
-        async def fake_fetch(paper_id, endpoint, limit, client, limiter):
+        async def fake_fetch(paper_id, endpoint, limit, client, limiter, outcomes=None):
             if endpoint == "references":
                 return [shared_paper]
             return []
@@ -272,7 +272,7 @@ class TestSnowballPapers:
         """When enable_forward=False, only references are fetched."""
         endpoints_called: list[str] = []
 
-        async def fake_fetch(paper_id, endpoint, limit, client, limiter):
+        async def fake_fetch(paper_id, endpoint, limit, client, limiter, outcomes=None):
             endpoints_called.append(endpoint)
             return []
 
@@ -291,7 +291,7 @@ class TestSnowballPapers:
         """When enable_backward=False, only citations are fetched."""
         endpoints_called: list[str] = []
 
-        async def fake_fetch(paper_id, endpoint, limit, client, limiter):
+        async def fake_fetch(paper_id, endpoint, limit, client, limiter, outcomes=None):
             endpoints_called.append(endpoint)
             return []
 

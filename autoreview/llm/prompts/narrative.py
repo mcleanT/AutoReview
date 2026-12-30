@@ -94,6 +94,14 @@ In addition to the section-by-section narrative plan, include these directives:
 5. **Ethics and societal considerations**: For the Ethics section, direct the writer to cover: retrieval corpus bias, intellectual property concerns, privacy-preserving gaps, environmental cost of retrieval infrastructure, and epistemic authority shifts.
 """
 
+    if evidence_map.unthemed_paper_ids:
+        n_unthemed = len(evidence_map.unthemed_paper_ids)
+        quality_directives += (
+            f"\n7. **Unthemed papers**: {n_unthemed} papers of the corpus were assigned to no "
+            "theme by the clustering step. Direct the writer to state this count in the "
+            "Methods and Limitations text, as papers with no theme, not as papers excluded.\n"
+        )
+
     visual_refs = ""
     if figures or tables:
         lines = ["6. **Visual references**: Direct section writers to reference these visuals:"]

@@ -28,6 +28,8 @@ class CheckStatus(StrEnum):
     PASSED = "passed"
     WARNING = "warning"
     FAILED = "failed"
+    #: The check could not measure anything. Neither a pass nor a failure.
+    CANNOT_EVALUATE = "cannot_evaluate"
 
 
 class RemediationAction(AutoReviewModel):
@@ -43,7 +45,8 @@ class ComprehensiveCheckResult(AutoReviewModel):
 
     check_name: str
     status: CheckStatus
-    score: float = 0.0
+    #: ``None`` when the check measured nothing; never a stand-in value.
+    score: float | None = 0.0
     details: str = ""
     metrics: dict[str, Any] = Field(default_factory=dict)
     remediation: RemediationAction | None = None
@@ -348,6 +351,10 @@ class PostGapRevalidator:
         )
 
 
+class BenchmarkLookupError(Exception):
+    """A benchmark lookup failed, which says nothing about whether a benchmark exists."""
+
+
 class SemanticScholarBenchmarkClient:
     """Queries Semantic Scholar to find a benchmark review and its references."""
 
@@ -373,10 +380,10 @@ class SemanticScholarBenchmarkClient:
                     },
                 )
                 resp.raise_for_status()
-                data = resp.json().get("data", [])
-            except (httpx.HTTPStatusError, httpx.RequestError) as e:
+                data = resp.json().get("data") or []
+            except (httpx.HTTPStatusError, httpx.RequestError, ValueError) as e:
                 logger.warning("benchmark.s2_search_failed", error=str(e))
-                return None
+                raise BenchmarkLookupError(f"benchmark search failed: {e}") from e
 
         # Filter for review papers, sort by citations
         reviews = [
@@ -404,14 +411,14 @@ class SemanticScholarBenchmarkClient:
                     params={"fields": "externalIds", "limit": 1000},
                 )
                 resp.raise_for_status()
-                data = resp.json().get("data", [])
-            except (httpx.HTTPStatusError, httpx.RequestError) as e:
+                data = resp.json().get("data") or []
+            except (httpx.HTTPStatusError, httpx.RequestError, ValueError) as e:
                 logger.warning("benchmark.s2_references_failed", error=str(e))
-                return []
+                raise BenchmarkLookupError(f"benchmark references failed: {e}") from e
 
         dois = []
         for ref in data:
-            cited = ref.get("citedPaper", {})
+            cited = ref.get("citedPaper") or {}
             ext = cited.get("externalIds") or {}
             doi = ext.get("DOI")
             if doi:
@@ -420,7 +427,21 @@ class SemanticScholarBenchmarkClient:
 
 
 class BenchmarkValidator:
-    """Validates pipeline recall against a benchmark review's references."""
+    """Validates pipeline recall against a benchmark review's references.
+
+    A check with nothing to compare reports ``CANNOT_EVALUATE`` with no score. It used to report
+    PASSED and 1.0, so a rate-limited lookup read as perfect recall.
+    """
+
+    @staticmethod
+    def _not_measured(details: str, **metrics: Any) -> ComprehensiveCheckResult:
+        return ComprehensiveCheckResult(
+            check_name="benchmark_validation",
+            status=CheckStatus.CANNOT_EVALUATE,
+            score=None,
+            details=details,
+            metrics=metrics,
+        )
 
     def __init__(
         self,
@@ -435,34 +456,33 @@ class BenchmarkValidator:
         topic: str,
         pipeline_dois: set[str],
     ) -> ComprehensiveCheckResult:
-        review = await self.s2_client.find_review(topic)
+        try:
+            review = await self.s2_client.find_review(topic)
+        except BenchmarkLookupError as e:
+            return self._not_measured(str(e), benchmark_found=None)
         if not review:
             logger.info("benchmark.no_review_found", topic=topic)
-            return ComprehensiveCheckResult(
-                check_name="benchmark_validation",
-                status=CheckStatus.PASSED,
-                score=1.0,
-                details="No benchmark review found for this topic; skipping validation",
-                metrics={"benchmark_found": False},
+            return self._not_measured(
+                "No benchmark review found for this topic; recall was not measured",
+                benchmark_found=False,
             )
 
         paper_id = review["paperId"]
         review_title = review.get("title", "Unknown")
         review_citations = review.get("citationCount", 0)
 
-        reference_dois = await self.s2_client.get_references(paper_id)
+        try:
+            reference_dois = await self.s2_client.get_references(paper_id)
+        except BenchmarkLookupError as e:
+            return self._not_measured(str(e), benchmark_found=True, benchmark_title=review_title)
         if not reference_dois:
             logger.info("benchmark.no_reference_dois", review_title=review_title)
-            return ComprehensiveCheckResult(
-                check_name="benchmark_validation",
-                status=CheckStatus.PASSED,
-                score=1.0,
-                details=f"Benchmark review '{review_title}' has no extractable reference DOIs",
-                metrics={
-                    "benchmark_found": True,
-                    "benchmark_title": review_title,
-                    "reference_count": 0,
-                },
+            return self._not_measured(
+                f"Benchmark review '{review_title}' has no extractable reference DOIs; "
+                "recall was not measured",
+                benchmark_found=True,
+                benchmark_title=review_title,
+                reference_count=0,
             )
 
         normalized_pipeline = {d.lower().strip() for d in pipeline_dois}
